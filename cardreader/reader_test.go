@@ -1,0 +1,483 @@
+package cardreader
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sync"
+	"testing"
+	"time"
+
+	"cardtool/partition"
+)
+
+func TestKindOf(t *testing.T) {
+	for name, want := range map[string]Kind{
+		"Built In SDXC Reader":                     KindSD,
+		"SD Card Reader":                           KindSD,
+		"Generic- SD/MMC":                          KindSD,
+		"APPLE SD Card Reader Media":               KindSD,
+		"USB3.0 CRW -SD":                           KindSD,
+		"MicroSD Reader":                           KindSD,
+		"ProGrade Digital CFexpress B":             KindCFexpressB,
+		"SanDisk PRO-READER CFexpress":             KindCFexpressB,
+		"Sony MRW-G1 XQD/CFexpress":                KindCFexpressB,
+		"CFX Card Reader":                          KindCFexpressB,
+		"CFexpress/SD dual reader":                 KindCFexpressB,
+		"TS5 Card Reader":                          KindUnknown,
+		"CalDigit TS5 Card Reader Media":           KindUnknown,
+		"Mass Storage Device":                      KindUnknown,
+		"SanDisk Extreme SSD":                      KindUnknown,
+		"USB DISK 3.0":                             KindUnknown,
+		"":                                         KindUnknown,
+		"Samsung Portable SSD T7 (not a card: sd)": KindUnknown,
+	} {
+		if got := kindOf(name); got != want {
+			t.Errorf("kindOf(%q) = %q, want %q", name, got, want)
+		}
+	}
+	if kindOf("Card Reader", "Generic SD Media") != KindSD {
+		t.Error("the second name is not read")
+	}
+	if !namedCFexpress("PG05.5", "CFexpress B Reader") || !namedCFexpress("Sony XQD") || namedCFexpress("Extreme SSD") {
+		t.Error("which readers call themselves CFexpress readers")
+	}
+}
+
+func TestCopyFile(t *testing.T) {
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "src"), filepath.Join(dir, "dst")
+	payload := bytes.Repeat([]byte{1, 2, 3}, 1_500_000) // 4.5 MB: several chunks
+	os.WriteFile(src, payload, 0o644)
+
+	var steps []int
+	if err := copyFile(context.Background(), src, dst, func(p int) { steps = append(steps, p) }); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(dst); !bytes.Equal(got, payload) {
+		t.Error("the copy differs")
+	}
+	if steps[0] != 0 || steps[len(steps)-1] != 100 || len(steps) < 4 {
+		t.Errorf("progress %v", steps)
+	}
+	// 100 is said once, when the file is in its place.
+	for i, p := range steps[:len(steps)-1] {
+		if p >= 100 || (i > 0 && p <= steps[i-1]) {
+			t.Errorf("progress %v", steps)
+			break
+		}
+	}
+	if left, _ := filepath.Glob(filepath.Join(dir, "*.zpatcher-copy")); len(left) != 0 {
+		t.Errorf("left behind: %v", left)
+	}
+
+	// An empty file is a file too, and takes the place of the one there.
+	os.WriteFile(src, nil, 0o644)
+	steps = nil
+	if err := copyFile(context.Background(), src, dst, func(p int) { steps = append(steps, p) }); err != nil {
+		t.Fatal(err)
+	}
+	if stat, _ := os.Stat(dst); stat.Size() != 0 || steps[len(steps)-1] != 100 {
+		t.Errorf("empty file: %d bytes, progress %v", stat.Size(), steps)
+	}
+
+	// Canceled: nothing is left behind, and what was there stays.
+	os.WriteFile(src, payload, 0o644)
+	os.WriteFile(dst, []byte("the file before"), 0o644)
+	ctx, cancel := context.WithCancel(context.Background())
+	err := copyFile(ctx, src, dst, func(p int) {
+		if p > 0 {
+			cancel()
+		}
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("canceled copy: %v", err)
+	}
+	if got, _ := os.ReadFile(dst); string(got) != "the file before" {
+		t.Error("a copy that was canceled changed the file that was there")
+	}
+	if left, _ := filepath.Glob(filepath.Join(dir, "*.zpatcher-copy")); len(left) != 0 {
+		t.Errorf("left behind: %v", left)
+	}
+
+	// What a copy that was cut short left is in nobody's way.
+	os.WriteFile(dst+".zpatcher-copy", []byte("half a file"), 0o644)
+	if err := copyFile(context.Background(), src, dst, func(int) {}); err != nil {
+		t.Errorf("over what an earlier copy left: %v", err)
+	}
+	if got, _ := os.ReadFile(dst); !bytes.Equal(got, payload) {
+		t.Error("the copy differs")
+	}
+
+	// The file the user chose is the one on the card already: it is not
+	// emptied by being copied onto itself.
+	if err := copyFile(context.Background(), dst, dst, func(int) {}); err != nil {
+		t.Errorf("onto itself: %v", err)
+	}
+	if got, _ := os.ReadFile(dst); !bytes.Equal(got, payload) {
+		t.Error("a file copied onto itself changed")
+	}
+
+	// A link at the destination is replaced, not written through.
+	if runtime.GOOS != "windows" {
+		elsewhere, link := filepath.Join(dir, "elsewhere"), filepath.Join(dir, "link")
+		os.WriteFile(elsewhere, []byte("not the card's"), 0o644)
+		if err := os.Symlink(elsewhere, link); err != nil {
+			t.Fatal(err)
+		}
+		if err := copyFile(context.Background(), src, link, func(int) {}); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := os.ReadFile(elsewhere); string(got) != "not the card's" {
+			t.Error("the copy went through a link")
+		}
+		if stat, err := os.Lstat(link); err != nil || !stat.Mode().IsRegular() {
+			t.Errorf("the link was not replaced by the file: %v", err)
+		}
+	}
+
+	if err := copyFile(context.Background(), dir, dst, func(int) {}); err == nil {
+		t.Error("a directory was copied")
+	}
+	if err := copyFile(context.Background(), filepath.Join(dir, "missing"), dst, func(int) {}); err == nil {
+		t.Error("a missing file was copied")
+	}
+	if err := copyFile(context.Background(), src, dir, func(int) {}); err == nil {
+		t.Error("a file was copied over a folder")
+	}
+}
+
+// fakeSystem is a system's part of the reader as a test sets it.
+type fakeSystem struct {
+	mu    sync.Mutex
+	cards []disk
+	// info and err are what inspect answers.
+	info cardInfo
+	err  error
+	// added counts the calls of addMBR, which answers addErr.
+	added  int
+	addErr error
+	idled  int
+}
+
+func (f *fakeSystem) candidates(context.Context) ([]disk, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]disk{}, f.cards...), nil
+}
+
+func (f *fakeSystem) inspect(context.Context, disk) (cardInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.info, f.err
+}
+
+func (f *fakeSystem) addMBR(ctx context.Context, d disk, info cardInfo, keep func([]partition.Region) error) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.added++
+	if f.addErr != nil {
+		return f.addErr
+	}
+	if err := keep([]partition.Region{{LBA: 0, Data: bytes.Repeat([]byte{0xEE}, 1024)}, {LBA: 99, Data: []byte("the backup header")}}); err != nil {
+		return err
+	}
+	// The card has its MBR, and its volume another name.
+	f.info.table, f.info.volume, f.info.partitionID = TableMBR, "v1", ""
+	return nil
+}
+
+func (f *fakeSystem) mountPoint(context.Context, disk, cardInfo) (string, error) { return "", nil }
+func (f *fakeSystem) unmount(context.Context, disk, cardInfo) error              { return nil }
+func (f *fakeSystem) idle() {
+	f.mu.Lock()
+	f.idled++
+	f.mu.Unlock()
+}
+
+func (f *fakeSystem) set(info cardInfo, err error) {
+	f.mu.Lock()
+	f.info, f.err = info, err
+	f.mu.Unlock()
+}
+
+var gptCard = cardInfo{table: TableGPT, volume: "v2", partitionID: "D03690C0-A9A9-41E3-95C5-4EE82E545C0A", volumeID: "fs-1"}
+
+// The reader keeps to the card it has while it is there, tells of each
+// card going and coming once, and takes no disk for the card that it
+// cannot tell from another.
+func TestUpdate(t *testing.T) {
+	type event struct {
+		present bool
+		kind    Kind
+	}
+	var events []event
+	fn := func(present bool, kind Kind) { events = append(events, event{present, kind}) }
+	var logged []string
+	sys := &fakeSystem{info: gptCard}
+	r := &Reader{sys: sys, log: func(m string) { logged = append(logged, m) }}
+	sd := disk{id: "disk4", name: "SD Reader", size: 100, blockSize: 512, kind: KindSD}
+	cf := disk{id: "disk5", name: "CFexpress Reader", size: 200, blockSize: 512, kind: KindCFexpressB}
+
+	step := func(first bool, cards []disk, want ...event) {
+		t.Helper()
+		events = nil
+		r.update(cards, first, fn)
+		if len(events) != len(want) {
+			t.Fatalf("events %v, want %v", events, want)
+		}
+		for i := range want {
+			if events[i] != want[i] {
+				t.Fatalf("events %v, want %v", events, want)
+			}
+		}
+	}
+	step(true, nil, event{false, KindUnknown}) // the state of the moment
+	step(false, nil)
+	step(false, []disk{sd}, event{true, KindSD})
+	if r.Describe() != "SD Reader · 100 bytes" {
+		t.Errorf("Describe: %q", r.Describe())
+	}
+	step(false, []disk{sd})
+	step(false, []disk{sd, cf}) // another disk: the card stays the card
+	// The card left. The disk that stood by is not taken in its place:
+	// nobody put it there as the card.
+	step(false, []disk{cf}, event{false, KindSD})
+	step(false, []disk{cf})
+	if r.Describe() != "" {
+		t.Errorf("Describe without a card: %q", r.Describe())
+	}
+	step(false, nil)
+	// Once it left and came back, it is a card that was inserted.
+	step(false, []disk{cf}, event{true, KindCFexpressB})
+	// The same reader, a card of another size: another card.
+	other := cf
+	other.size = 300
+	step(false, []disk{other}, event{false, KindCFexpressB}, event{true, KindCFexpressB})
+	step(false, nil, event{false, KindCFexpressB})
+
+	// Two disks at once: neither is taken, and the reader says so once.
+	logged = nil
+	step(false, []disk{sd, cf})
+	step(false, []disk{sd, cf})
+	if len(logged) != 1 {
+		t.Errorf("said of two disks: %q", logged)
+	}
+	step(false, []disk{sd}, event{true, KindSD}) // one was taken out: the other is the card
+
+	// A watch that starts is told the card an earlier watch saw come.
+	step(true, []disk{sd}, event{true, KindSD})
+	step(true, nil, event{false, KindSD})
+	step(true, nil, event{false, KindUnknown})
+
+	// What the reader read of a card is forgotten with the card.
+	r.update([]disk{sd}, false, fn)
+	if table, err := r.PartitionTable(context.Background()); err != nil || table != TableGPT {
+		t.Fatalf("%q, %v", table, err)
+	}
+	if _, info, _ := r.current(); info.volume != "v2" {
+		t.Error("what was read is not kept")
+	}
+	r.update(nil, false, fn)
+	r.update([]disk{cf}, false, fn)
+	if _, info, _ := r.current(); info.volume != "" {
+		t.Error("what was read of the card before is kept")
+	}
+	r.update(nil, false, fn)
+	for name, err := range map[string]error{
+		"PartitionTable": func() error { _, err := r.PartitionTable(context.Background()); return err }(),
+		"AddMBR":         r.AddMBR(context.Background()),
+		"Copy":           r.Copy(context.Background(), "/nothing", func(int) {}),
+		"Unmount":        r.Unmount(context.Background()),
+	} {
+		if !errors.Is(err, ErrNoCard) {
+			t.Errorf("%s without a card: %v", name, err)
+		}
+	}
+}
+
+// What a card holds decides what the page says of it: a card with another
+// file system is for its owner to format.
+func TestPartitionTable(t *testing.T) {
+	sys := &fakeSystem{}
+	r := &Reader{sys: sys, log: func(string) {}}
+	fn := func(bool, Kind) {}
+	card := disk{id: "disk4", name: "SD Reader", size: 100, blockSize: 512}
+	r.update([]disk{card}, true, fn)
+	ctx := context.Background()
+
+	for name, c := range map[string]struct {
+		err   error
+		found string
+		// format is whether the user is asked to format the card.
+		format bool
+	}{
+		"NTFS":                     {&partition.NoDataPartitionError{Found: []partition.FS{partition.FSNTFS}}, "NTFS", true},
+		"two file systems":         {&partition.NoDataPartitionError{Found: []partition.FS{"APFS", partition.FSNTFS}}, "APFS, NTFS", true},
+		"no file system":           {&partition.NoDataPartitionError{}, "", true},
+		"not the first partition":  {errNotFirst, "", true},
+		"no partition table":       {partition.ErrNoPartitionTable, "", true},
+		"a damaged GPT":            {partition.ErrNoGPT, "", true},
+		"other partitions":         {partition.ErrLayout, "", true},
+		"both tables":              {partition.ErrHybrid, "", true},
+		"an old boot sector":       {partition.ErrBootSector, "", true},
+		"an odd protective entry":  {partition.ErrInconsistent, "", true},
+		"another card":             {partition.ErrChanged, "", false},
+		"a card that is too large": {partition.ErrTooLarge, "", false},
+		"a card that is not read":  {io.ErrUnexpectedEOF, "", false},
+	} {
+		sys.set(cardInfo{}, c.err)
+		_, err := r.PartitionTable(ctx)
+		var format *FormatError
+		if !errors.Is(err, c.err) {
+			t.Errorf("%s: %v does not wrap %v", name, err, c.err)
+		}
+		if got := errors.As(err, &format); got != c.format || (got && format.Found != c.found) {
+			t.Errorf("%s: a card to format: %v, found %+v; want %v, %q", name, got, format, c.format, c.found)
+		}
+	}
+
+	// A card whose switch is on is not a card to format.
+	locked := card
+	locked.id, locked.readOnly = "disk6", true
+	r.update(nil, false, fn)
+	r.update([]disk{locked}, false, fn)
+	sys.set(gptCard, nil)
+	if _, err := r.PartitionTable(ctx); !errors.Is(err, errWriteProtected) {
+		t.Errorf("a write-protected card: %v", err)
+	}
+}
+
+// The card that is written is the card that was read: by its file system,
+// which stays the same when its partition table changes.
+func TestSameCard(t *testing.T) {
+	sys := &fakeSystem{info: gptCard}
+	dir := t.TempDir()
+	r := &Reader{sys: sys, dir: dir, log: func(string) {}}
+	fn := func(bool, Kind) {}
+	card := disk{id: "disk4", name: "SD Reader", size: 64 << 20, blockSize: 512}
+	r.update([]disk{card}, true, fn)
+	ctx := context.Background()
+
+	// Not before the card was read.
+	if err := r.AddMBR(ctx); err == nil || sys.added != 0 {
+		t.Errorf("AddMBR of a card that was not read: %v", err)
+	}
+	if table, err := r.PartitionTable(ctx); err != nil || table != TableGPT {
+		t.Fatalf("%q, %v", table, err)
+	}
+
+	// Another card took its place in the reader, of the same size.
+	swapped := gptCard
+	swapped.volumeID = "fs-2"
+	sys.set(swapped, nil)
+	for name, err := range map[string]error{
+		"AddMBR":  r.AddMBR(ctx),
+		"Copy":    r.Copy(ctx, "/nothing", func(int) {}),
+		"Unmount": r.Unmount(ctx),
+	} {
+		if !errors.Is(err, partition.ErrChanged) {
+			t.Errorf("%s of another card: %v", name, err)
+		}
+	}
+	if sys.added != 0 {
+		t.Error("another card was written")
+	}
+	// A card without a file system to tell it by is not written either.
+	nameless := gptCard
+	nameless.volumeID = ""
+	sys.set(nameless, nil)
+	if err := r.AddMBR(ctx); !errors.Is(err, partition.ErrChanged) {
+		t.Errorf("AddMBR of a card that cannot be told: %v", err)
+	}
+
+	// The card itself: its tables are kept, then it has its MBR.
+	sys.set(gptCard, nil)
+	if err := r.Copy(ctx, "/nothing", func(int) {}); err == nil {
+		t.Error("a file was copied to a card without an MBR")
+	}
+	if err := r.AddMBR(ctx); err != nil || sys.added != 1 {
+		t.Fatalf("AddMBR: %v, %d times", err, sys.added)
+	}
+	if _, info, _ := r.current(); info.table != TableMBR || info.volume != "v1" {
+		t.Errorf("what is known of the card after: %+v", info)
+	}
+	kept, _ := filepath.Glob(filepath.Join(dir, "replaced-sectors", "*.bin"))
+	if len(kept) != 1 {
+		t.Fatalf("kept: %v", kept)
+	}
+	data, _ := os.ReadFile(kept[0])
+	line, rest, _ := bytes.Cut(data, []byte("\n"))
+	if !bytes.Contains(line, []byte("sectors of 512 bytes")) {
+		t.Errorf("the first line: %q", line)
+	}
+	var regions []partition.Region
+	for len(rest) >= 16 {
+		lba, n := binary.LittleEndian.Uint64(rest[0:8]), binary.LittleEndian.Uint64(rest[8:16])
+		if uint64(len(rest)-16) < n {
+			t.Fatal("a region is cut short")
+		}
+		regions = append(regions, partition.Region{LBA: lba, Data: rest[16 : 16+n]})
+		rest = rest[16+n:]
+	}
+	if len(rest) != 0 || len(regions) != 2 || regions[0].LBA != 0 || len(regions[0].Data) != 1024 || regions[0].Data[0] != 0xEE ||
+		regions[1].LBA != 99 || string(regions[1].Data) != "the backup header" {
+		t.Errorf("what was kept: %d regions, %d bytes over", len(regions), len(rest))
+	}
+
+	// Again: the card has its MBR, and is left alone.
+	if err := r.AddMBR(ctx); err != nil || sys.added != 1 {
+		t.Errorf("a second AddMBR: %v, %d times", err, sys.added)
+	}
+
+	// What only the card's own sectors told, when it was open to be
+	// written: a card for its owner to format. A user who declined is one
+	// who declined.
+	sys.set(gptCard, nil)
+	r.PartitionTable(ctx)
+	sys.addErr = partition.ErrHybrid
+	var format *FormatError
+	if err := r.AddMBR(ctx); !errors.As(err, &format) || !errors.Is(err, partition.ErrHybrid) {
+		t.Errorf("AddMBR of a card with both tables: %v", err)
+	}
+	sys.addErr = ErrCanceled
+	if err := r.AddMBR(ctx); !errors.Is(err, ErrCanceled) || errors.As(err, &format) {
+		t.Errorf("AddMBR the user declined: %v", err)
+	}
+}
+
+// A watch that ends lets go of what the system's part holds of the card.
+func TestWatchEnds(t *testing.T) {
+	sys := &fakeSystem{}
+	r := &Reader{sys: sys, log: func(string) {}}
+	ctx, cancel := context.WithCancel(context.Background())
+	said := make(chan bool, 4)
+	r.Watch(ctx, func(present bool, kind Kind) { said <- present })
+	if <-said {
+		t.Error("a card in an empty reader")
+	}
+	cancel()
+	for wait := 0; ; wait++ {
+		sys.mu.Lock()
+		idled := sys.idled
+		sys.mu.Unlock()
+		if idled == 1 {
+			break
+		}
+		if wait == 100 {
+			t.Fatalf("the system's part was told %d times that the watch ended", idled)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	// A reader without a system's part has no card, and says so at once.
+	none := &Reader{log: func(string) {}}
+	none.Watch(context.Background(), func(present bool, kind Kind) { said <- present })
+	if <-said {
+		t.Error("a card on a system without card readers")
+	}
+}
