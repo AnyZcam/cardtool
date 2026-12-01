@@ -14,14 +14,14 @@ import (
 )
 
 // loopCard is an image of a card on a loop device, for the test that
-// follows. It runs as root with ZPATCHER_DISK_TESTS=1 only, and needs
+// follows. It runs as root with ZFLASHKIT_DISK_TESTS=1 only, and needs
 // sfdisk, losetup and the mkfs of the file system:
 //
-//	sudo ZPATCHER_DISK_TESTS=1 go test ./cardreader -run TestLoopCard -v
+//	sudo ZFLASHKIT_DISK_TESTS=1 go test ./cardreader -run TestLoopCard -v
 func loopCard(t *testing.T, label, mkfs string, args ...string) (dev string) {
 	t.Helper()
-	if os.Getenv("ZPATCHER_DISK_TESTS") == "" {
-		t.Skip("set ZPATCHER_DISK_TESTS=1, as root, to run the tests that attach disk images")
+	if os.Getenv("ZFLASHKIT_DISK_TESTS") == "" {
+		t.Skip("set ZFLASHKIT_DISK_TESTS=1, as root, to run the tests that attach disk images")
 	}
 	if os.Geteuid() != 0 {
 		t.Skip("the tests that attach disk images run as root")
@@ -139,7 +139,7 @@ func TestLoopCard(t *testing.T) {
 
 			// Linux still reads the card, and a file reaches it.
 			src := filepath.Join(t.TempDir(), "payload.img")
-			payload := bytes.Repeat([]byte("ZpatcherOS "), 300_000)
+			payload := bytes.Repeat([]byte("ZFlashCore "), 300_000)
 			if err := os.WriteFile(src, payload, 0o644); err != nil {
 				t.Fatal(err)
 			}

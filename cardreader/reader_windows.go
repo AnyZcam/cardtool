@@ -64,7 +64,7 @@ const (
 const maxDrives = 64
 
 // helperFlag starts the app as the helper that adds an MBR.
-const helperFlag = "--zpatcher-card-helper"
+const helperFlag = "--zflashkit-card-helper"
 
 // What the helper's exit code says. They are apart from the codes a
 // program ends with by itself: 1 and 2 for errors and panics, 259 for one

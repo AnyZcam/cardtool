@@ -31,7 +31,7 @@ import (
 // is: "disk7" on macOS, a disk number on Windows. It is for development,
 // to try the reader on a disk image, and bypasses the checks that keep
 // the reader to removable media.
-const DeviceEnv = "ZPATCHER_CARD_DEVICE"
+const DeviceEnv = "ZFLASHKIT_CARD_DEVICE"
 
 // pollEvery is how often the reader looks for a card while it is watched.
 const pollEvery = 1500 * time.Millisecond
@@ -571,7 +571,7 @@ func SaveRegions(dir, name string, blockSize int, size uint64, regions []partiti
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
-	data := []byte(fmt.Sprintf("Zpatcher: sectors of %d bytes replaced on a card of %d bytes\n", blockSize, size))
+	data := []byte(fmt.Sprintf("ZFlashKit: sectors of %d bytes replaced on a card of %d bytes\n", blockSize, size))
 	for _, region := range regions {
 		data = binary.LittleEndian.AppendUint64(data, region.LBA)
 		data = binary.LittleEndian.AppendUint64(data, uint64(len(region.Data)))
@@ -657,7 +657,7 @@ func copyFile(ctx context.Context, src, dst string, progress func(percent int)) 
 		}
 	}
 
-	tmp := dst + ".zpatcher-copy"
+	tmp := dst + ".zflashkit-copy"
 	os.Remove(tmp) // what a copy that was cut short left
 	tidy(tmp)
 	out, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)

@@ -228,11 +228,11 @@ func TestReceiveFD(t *testing.T) {
 }
 
 // image is a disk image attached as a card, for the tests that follow.
-// They run with ZPATCHER_DISK_TESTS=1 only: they attach disk images.
+// They run with ZFLASHKIT_DISK_TESTS=1 only: they attach disk images.
 func image(t *testing.T, layout, fs string) (dev string) {
 	t.Helper()
-	if os.Getenv("ZPATCHER_DISK_TESTS") == "" {
-		t.Skip("set ZPATCHER_DISK_TESTS=1 to run the tests that attach disk images")
+	if os.Getenv("ZFLASHKIT_DISK_TESTS") == "" {
+		t.Skip("set ZFLASHKIT_DISK_TESTS=1 to run the tests that attach disk images")
 	}
 	path := filepath.Join(t.TempDir(), "card.dmg")
 	if out, err := exec.Command("/usr/bin/hdiutil", "create", "-size", "64m", "-fs", fs, "-layout", layout, "-volname", "ZPTEST", path).CombinedOutput(); err != nil {
@@ -334,7 +334,7 @@ func TestCardWithGPT(t *testing.T) {
 			if len(kept) != 1 {
 				t.Fatalf("kept sectors: %v", kept)
 			}
-			if data, _ := os.ReadFile(kept[0]); !bytes.HasPrefix(data, []byte("Zpatcher: sectors of 512 bytes")) || !bytes.Contains(data, []byte("EFI PART")) {
+			if data, _ := os.ReadFile(kept[0]); !bytes.HasPrefix(data, []byte("ZFlashKit: sectors of 512 bytes")) || !bytes.Contains(data, []byte("EFI PART")) {
 				t.Errorf("what was kept is not the card's tables")
 			}
 			// Again: nothing to do, nothing kept.
@@ -346,8 +346,8 @@ func TestCardWithGPT(t *testing.T) {
 			}
 
 			// macOS still reads the card, and the file reaches it.
-			src := filepath.Join(t.TempDir(), "zpatcheros-test.img")
-			payload := bytes.Repeat([]byte("ZpatcherOS "), 300_000) // 3.3 MB
+			src := filepath.Join(t.TempDir(), "zflashcore-test.img")
+			payload := bytes.Repeat([]byte("ZFlashCore "), 300_000) // 3.3 MB
 			if err := os.WriteFile(src, payload, 0o644); err != nil {
 				t.Fatal(err)
 			}
@@ -367,14 +367,14 @@ func TestCardWithGPT(t *testing.T) {
 			_, info, _ := r.current()
 			pinfo, _ := plist(ctx, "info", "-plist", info.volume)
 			mount := str(pinfo, "MountPoint")
-			if got, err := os.ReadFile(filepath.Join(mount, "zpatcheros-test.img")); err != nil || !bytes.Equal(got, payload) {
+			if got, err := os.ReadFile(filepath.Join(mount, "zflashcore-test.img")); err != nil || !bytes.Equal(got, payload) {
 				t.Fatalf("the file on the card: %d bytes, %v", len(got), err)
 			}
 			// Nothing of macOS's own beside it, nor of the copy.
-			if left, _ := filepath.Glob(filepath.Join(mount, "*zpatcheros-test.img*")); len(left) != 1 {
+			if left, _ := filepath.Glob(filepath.Join(mount, "*zflashcore-test.img*")); len(left) != 1 {
 				t.Errorf("on the card beside the file: %v", left)
 			}
-			if left, _ := filepath.Glob(filepath.Join(mount, "._zpatcheros*")); len(left) != 0 {
+			if left, _ := filepath.Glob(filepath.Join(mount, "._zflashcore*")); len(left) != 0 {
 				t.Errorf("macOS's own file beside it is left on the card: %v", left)
 			}
 

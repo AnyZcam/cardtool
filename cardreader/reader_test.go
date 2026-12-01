@@ -72,7 +72,7 @@ func TestCopyFile(t *testing.T) {
 			break
 		}
 	}
-	if left, _ := filepath.Glob(filepath.Join(dir, "*.zpatcher-copy")); len(left) != 0 {
+	if left, _ := filepath.Glob(filepath.Join(dir, "*.zflashkit-copy")); len(left) != 0 {
 		t.Errorf("left behind: %v", left)
 	}
 
@@ -101,12 +101,12 @@ func TestCopyFile(t *testing.T) {
 	if got, _ := os.ReadFile(dst); string(got) != "the file before" {
 		t.Error("a copy that was canceled changed the file that was there")
 	}
-	if left, _ := filepath.Glob(filepath.Join(dir, "*.zpatcher-copy")); len(left) != 0 {
+	if left, _ := filepath.Glob(filepath.Join(dir, "*.zflashkit-copy")); len(left) != 0 {
 		t.Errorf("left behind: %v", left)
 	}
 
 	// What a copy that was cut short left is in nobody's way.
-	os.WriteFile(dst+".zpatcher-copy", []byte("half a file"), 0o644)
+	os.WriteFile(dst+".zflashkit-copy", []byte("half a file"), 0o644)
 	if err := copyFile(context.Background(), src, dst, func(int) {}); err != nil {
 		t.Errorf("over what an earlier copy left: %v", err)
 	}
