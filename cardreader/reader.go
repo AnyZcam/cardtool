@@ -1,8 +1,9 @@
 // Package cardreader is the memory card in a card reader of this
 // computer, on macOS, Windows and Linux.
 //
-// It only ever acts on removable media, never on a disk that is fixed in
-// its enclosure, and it writes two things: a file to the card's file
+// It acts on removable media, and on a disk that may be a CFexpress card
+// in a reader that shows its card as a fixed disk only once the user says
+// that it is the card (see Choose). It writes two things: a file to the card's file
 // system, and, when asked, the card's partition tables (see package
 // partition). Each system's part is in reader_<os>.go; this file is what
 // they share.
@@ -20,6 +21,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -35,6 +37,11 @@ const DeviceEnv = "ZFLASHKIT_CARD_DEVICE"
 
 // pollEvery is how often the reader looks for a card while it is watched.
 const pollEvery = 1500 * time.Millisecond
+
+// maxCardSize is the largest disk that may be a memory card: the largest
+// CFexpress cards hold 4 TB. A larger disk is a drive, and the reader never
+// offers it as a card.
+const maxCardSize = 4_200_000_000_000
 
 // Kind is a type of memory card.
 type Kind string
@@ -143,6 +150,11 @@ type disk struct {
 	kind      Kind
 	// readOnly is whether the card's write-protect switch is on.
 	readOnly bool
+	// unsure is a disk that may be a card, or may be a drive: a fixed
+	// disk outside the computer, which some CFexpress readers make of
+	// their card. The reader takes it for the card only once the user
+	// chose it (see Choose).
+	unsure bool
 }
 
 func (d disk) String() string {
@@ -152,6 +164,9 @@ func (d disk) String() string {
 // same reports whether two listings are of one card, as far as a listing
 // tells: what the card holds is checked again before it is written.
 func (d disk) same(o disk) bool { return d.id == o.id && d.size == o.size }
+
+// key is what a listing of a disk is known by.
+func (d disk) key() string { return d.id + "/" + fmt.Sprint(d.size) }
 
 // cardInfo is what the reader found on a card.
 type cardInfo struct {
@@ -206,6 +221,15 @@ type Reader struct {
 	// several is whether the reader said that it cannot tell which of
 	// several disks is the card.
 	several bool
+	// unsure are the disks that may be the card, as listed last, and
+	// chosen those of them the user said are the card, by key, for as
+	// long as they are listed.
+	unsure []disk
+	chosen map[string]bool
+	// onUnsure is told of the disks that may be the card when they
+	// change, and wake has a watch look again at once.
+	onUnsure func([]Card)
+	wake     chan struct{}
 }
 
 // New returns the reader of this system. dir is a directory of the
@@ -215,7 +239,7 @@ func New(dir string, log func(message string)) *Reader {
 	if log == nil {
 		log = func(string) {}
 	}
-	return &Reader{sys: newSystem(log), dir: dir, log: log}
+	return &Reader{sys: newSystem(log), dir: dir, log: log, wake: make(chan struct{}, 1)}
 }
 
 // Supported reports whether this system has a card reader part.
@@ -234,10 +258,13 @@ type Card struct {
 	Kind      Kind   `json:"kind"`
 	// ReadOnly is whether the card's write-protect switch is on.
 	ReadOnly bool `json:"readOnly"`
+	// Unsure is a disk that may be a card or a drive: the reader takes
+	// it for the card only when it is chosen, with Choose or Select.
+	Unsure bool `json:"unsure,omitempty"`
 }
 
 func (d disk) card() Card {
-	return Card{ID: d.id, Name: d.name, Size: d.size, BlockSize: d.blockSize, Kind: d.kind, ReadOnly: d.readOnly}
+	return Card{ID: d.id, Name: d.name, Size: d.size, BlockSize: d.blockSize, Kind: d.kind, ReadOnly: d.readOnly, Unsure: d.unsure}
 }
 
 // Info is what the reader found on a card.
@@ -252,7 +279,8 @@ type Info struct {
 	VolumeID string `json:"volumeId"`
 }
 
-// List lists the memory cards in the readers of this computer.
+// List lists the memory cards in the readers of this computer, and the
+// disks that may be one, which say they are Unsure.
 func (r *Reader) List(ctx context.Context) ([]Card, error) {
 	if r.sys == nil {
 		return nil, ErrUnsupported
@@ -270,7 +298,8 @@ func (r *Reader) List(ctx context.Context) ([]Card, error) {
 
 // Select makes the card of that ID the one the reader's methods act on,
 // for a program that does not Watch the reader. With "" it takes the one
-// card there is, and fails with ErrNoCard or ErrSeveral otherwise.
+// card there is, and fails with ErrNoCard or ErrSeveral otherwise: a disk
+// that may be a card or a drive is taken only when its ID is given.
 func (r *Reader) Select(ctx context.Context, id string) (Card, error) {
 	if r.sys == nil {
 		return Card{}, ErrUnsupported
@@ -280,7 +309,12 @@ func (r *Reader) Select(ctx context.Context, id string) (Card, error) {
 		return Card{}, err
 	}
 	var found *disk
+	unsure := 0
 	for i := range disks {
+		if id == "" && disks[i].unsure {
+			unsure++
+			continue
+		}
 		if id == "" || sameID(disks[i].id, id) {
 			if found != nil {
 				return Card{}, ErrSeveral
@@ -292,12 +326,89 @@ func (r *Reader) Select(ctx context.Context, id string) (Card, error) {
 		if id != "" {
 			return Card{}, fmt.Errorf("%w: %s is not a memory card in a reader", ErrNoCard, id)
 		}
+		if unsure > 0 {
+			return Card{}, fmt.Errorf("%w: a disk that may be one is listed; name it if it is the card", ErrNoCard)
+		}
 		return Card{}, ErrNoCard
+	}
+	if found.unsure {
+		r.log("card reader: " + found.String() + " is taken for the card, as it was named")
 	}
 	r.mu.Lock()
 	r.card, r.info = found, cardInfo{}
 	r.mu.Unlock()
 	return found.card(), nil
+}
+
+// OnUnsure has fn told, while the reader is watched, of the disks that
+// may be the card or may be a drive, each time they change: those of
+// them the user chose are no longer told. Call it before Watch.
+func (r *Reader) OnUnsure(fn func([]Card)) {
+	r.mu.Lock()
+	r.onUnsure = fn
+	r.mu.Unlock()
+}
+
+// Choose takes a disk that may be the card for the card, as the user
+// said it is, while the reader is watched: it is the card from the
+// watch's next look on, for as long as it stays in the reader.
+func (r *Reader) Choose(id string) error {
+	r.mu.Lock()
+	var found *disk
+	for i := range r.unsure {
+		if sameID(r.unsure[i].id, id) {
+			found = &r.unsure[i]
+			break
+		}
+	}
+	if found == nil {
+		r.mu.Unlock()
+		return fmt.Errorf("%w: %s is not a disk that may be the card", ErrNoCard, id)
+	}
+	if r.chosen == nil {
+		r.chosen = map[string]bool{}
+	}
+	r.chosen[found.key()] = true
+	said := found.String()
+	r.mu.Unlock()
+	r.log("card reader: " + said + " was chosen as the card by the user")
+	select {
+	case r.wake <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+// sort splits a listing into the disks that are cards, the chosen ones
+// among them, and those that may be one, and forgets the choices of the
+// disks that left. It reports whether the second have changed.
+func (r *Reader) sort(listed []disk) (cards, unsure []disk, changed bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	there := map[string]bool{}
+	for _, d := range listed {
+		there[d.key()] = true
+		switch {
+		case !d.unsure:
+			cards = append(cards, d)
+		case r.chosen[d.key()]:
+			d.unsure = false
+			cards = append(cards, d)
+		default:
+			unsure = append(unsure, d)
+		}
+	}
+	for key := range r.chosen {
+		if !there[key] {
+			delete(r.chosen, key)
+		}
+	}
+	changed = len(unsure) != len(r.unsure)
+	for i := 0; !changed && i < len(unsure); i++ {
+		changed = unsure[i] != r.unsure[i]
+	}
+	r.unsure = unsure
+	return cards, unsure, changed
 }
 
 // sameID reports whether a name someone typed is a card's ID: with or
@@ -337,18 +448,23 @@ func (r *Reader) Describe() string {
 	return r.card.name + " · " + formatSize(r.card.size)
 }
 
-// Watch follows the card reader until ctx is done.
+// Watch follows the card reader until ctx is done. A disk that may be the
+// card or a drive is not taken for the card until it is chosen: it is told
+// to the function given to OnUnsure.
 func (r *Reader) Watch(ctx context.Context, fn func(present bool, kind Kind)) {
 	if r.sys == nil {
 		fn(false, KindUnknown)
 		return
 	}
+	r.mu.Lock()
+	r.unsure = nil
+	r.mu.Unlock()
 	go func() {
 		defer r.sys.idle()
 		var failed string
 		first := true
 		for {
-			cards, err := r.sys.candidates(ctx)
+			listed, err := r.sys.candidates(ctx)
 			if ctx.Err() != nil {
 				return
 			}
@@ -365,12 +481,24 @@ func (r *Reader) Watch(ctx context.Context, fn func(present bool, kind Kind)) {
 			// the first of a watch, which has to say how things are,
 			// takes it for no card.
 			if err == nil || first {
+				cards, unsure, changed := r.sort(listed)
 				r.update(cards, first, fn)
+				r.mu.Lock()
+				tell := r.onUnsure
+				r.mu.Unlock()
+				if tell != nil && (changed || first) {
+					list := make([]Card, len(unsure))
+					for i, d := range unsure {
+						list[i] = d.card()
+					}
+					tell(list)
+				}
 				first = false
 			}
 			select {
 			case <-ctx.Done():
 				return
+			case <-r.wake:
 			case <-time.After(pollEvery):
 			}
 		}
@@ -385,7 +513,7 @@ func (r *Reader) Watch(ctx context.Context, fn func(present bool, kind Kind)) {
 // reader takes none, and a disk that was there beside the card is not
 // taken in its place when the card leaves.
 func (r *Reader) update(cards []disk, first bool, fn func(bool, Kind)) {
-	key := func(d disk) string { return d.id + "/" + fmt.Sprint(d.size) }
+	key := disk.key
 
 	r.mu.Lock()
 	if first {
@@ -747,10 +875,49 @@ func kindOf(names ...string) Kind {
 }
 
 // namedCFexpress reports whether a reader calls itself a CFexpress or XQD
-// reader: the readers whose cards systems take for fixed disks.
+// reader, or a card reader at all, or a card in it calls itself by a
+// CFexpress card's model: the readers whose cards systems take for fixed
+// disks, and their cards.
 func namedCFexpress(names ...string) bool {
 	name := strings.ToLower(strings.Join(names, " "))
-	return strings.Contains(name, "cfexpress") || strings.Contains(name, "xqd")
+	for _, mark := range []string{"cfexpress", "xqd", "card reader", "cardreader", "card-reader"} {
+		if strings.Contains(name, mark) {
+			return true
+		}
+	}
+	for _, word := range strings.FieldsFunc(name, func(r rune) bool { return r == ' ' || r == '_' || r == ',' }) {
+		// Sony, SanDisk, Nikon, Lexar, ProGrade and Delkin cards.
+		for _, model := range []string{"ceb-g", "sdcfe", "mc-cf", "lcxex", "pgcfx", "dcfx"} {
+			if strings.HasPrefix(word, model) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// cameraFolder is a folder of DCIM a Nikon camera makes: 100NCZ_8,
+// 100NIKON, 100NCD.
+var cameraFolder = regexp.MustCompile(`^[1-9][0-9]{2}(NCZ_|NIKON|NCD)`)
+
+// cameraFolders reports whether the root of one of these file systems has
+// the folders of a Nikon camera's pictures: a card that was in one.
+func cameraFolders(roots ...string) bool {
+	for _, root := range roots {
+		if root == "" {
+			continue
+		}
+		entries, err := os.ReadDir(filepath.Join(root, "DCIM"))
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if e.IsDir() && cameraFolder.MatchString(e.Name()) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // safeName keeps the letters and digits of a name, for a file name.

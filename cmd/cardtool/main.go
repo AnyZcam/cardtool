@@ -31,7 +31,9 @@ const usage = `cardtool: memory cards for a Nikon Z camera to start from
   cardtool watch                     tell when a card is put in or taken out, until interrupted
 
 A card is named as list names it: disk4 on macOS, 2 on Windows, sdb on
-Linux. Without a name, the one card there is is meant. An image is a file
+Linux. Without a name, the one card there is is meant. Some CFexpress
+readers show their card as a fixed disk, as a drive is shown: list marks
+such a disk, and it is used only when it is named. An image is a file
 that holds a card sector by sector.
 
   --json         answer in JSON, on standard output
@@ -280,6 +282,9 @@ func describe(c cardreader.Card) string {
 	s := fmt.Sprintf("%s  %s  %s  %s", c.ID, size(c.Size), kind, c.Name)
 	if c.ReadOnly {
 		s += "  (write-protected)"
+	}
+	if c.Unsure {
+		s += "  (a card or a drive: name it if it is the card)"
 	}
 	return s
 }

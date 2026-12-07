@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -32,6 +33,7 @@ import (
 const (
 	diskutil = "/usr/sbin/diskutil"
 	authopen = "/usr/libexec/authopen"
+	ioreg    = "/usr/sbin/ioreg"
 )
 
 // supported is whether this system has a card reader part.
@@ -208,7 +210,9 @@ func plistValue(dec *xml.Decoder, start xml.StartElement) (any, error) {
 		case "integer":
 			n, err := strconv.ParseInt(strings.TrimSpace(text), 10, 64)
 			if err != nil {
-				return nil, err
+				// A number too large for it, as the I/O registry
+				// has: kept as it is written.
+				return strings.TrimSpace(text), nil
 			}
 			return n, nil
 		case "real":
@@ -299,6 +303,20 @@ func (s *darwin) list(ctx context.Context) ([]disk, error) {
 
 	var cards []disk
 	seen := map[string]bool{}
+	// once says something of a disk once while it stays.
+	once := func(key, message string) {
+		seen[key] = true
+		s.mu.Lock()
+		said := s.ignored[key]
+		s.ignored[key] = true
+		s.mu.Unlock()
+		if !said {
+			s.log("card reader: " + message)
+		}
+	}
+	// What the devices the disks are on call themselves, asked of the
+	// I/O registry when a disk may be a card.
+	var registry map[string][]string
 	for _, entry := range dicts(list["AllDisksAndPartitions"]) {
 		id := str(entry, "DeviceIdentifier")
 		if !diskID.MatchString(id) || (override != "" && id != override) {
@@ -321,22 +339,48 @@ func (s *darwin) list(ctx context.Context) ([]disk, error) {
 			continue // an empty slot, or a disk this reader cannot address
 		}
 		d := disk{id: id, name: name, size: size, blockSize: blockSize, readOnly: !flag(info, "WritableMedia", true)}
-		if why := notCard(info); why != "" && override == "" {
+		key := d.key()
+		names := []string{str(info, "MediaName"), str(info, "IORegistryEntryName")}
+		why := notCard(info)
+		maybe := mayBeCard(info, entry)
+		if why != "" && maybe != "" && !flag(info, "Internal", true) && flag(info, "WholeDisk", false) {
+			why += ", and " + maybe
+		}
+		if why != "" && override == "" && maybe == "" {
+			// A fixed disk outside this Mac, which a CFexpress
+			// reader may make of its card: the card when its reader
+			// or the card says so, or when it holds a Nikon
+			// camera's pictures; else the user is asked.
+			if registry == nil {
+				registry = registryNames(ctx)
+			}
+			names = append(names, registry[id]...)
+			switch {
+			case namedCFexpress(names...):
+				once(key, d.String()+" is taken for a memory card: its reader shows it as a fixed disk, and says it is a CFexpress reader or card ("+strings.Join(nonEmpty(names), ", ")+")")
+			case cameraFolders(mounted(entry)...):
+				once(key, d.String()+" is taken for a memory card: its reader shows it as a fixed disk, and it holds a Nikon camera's folders")
+			default:
+				d.unsure = true
+				once(key, d.String()+" may be a memory card or a drive: its reader shows it as a fixed disk ("+strings.Join(nonEmpty(names), ", ")+"); it is used only if the user chooses it")
+			}
+			why = ""
+			d.kind = kindOf(names...)
+			if d.kind == KindUnknown {
+				d.kind = KindCFexpressB // the cards readers show as fixed disks
+			}
+		}
+		if why != "" && override == "" {
 			// Said of the disks someone may have meant as the card:
 			// the ones outside this Mac.
-			if key := id + "/" + strconv.FormatUint(size, 10); !flag(info, "Internal", true) {
-				seen[key] = true
-				s.mu.Lock()
-				said := s.ignored[key]
-				s.ignored[key] = true
-				s.mu.Unlock()
-				if !said {
-					s.log("card reader: " + d.String() + " is not taken for a memory card: " + why)
-				}
+			if !flag(info, "Internal", true) {
+				once(key, d.String()+" is not taken for a memory card: "+why)
 			}
 			continue
 		}
-		d.kind = kindOf(str(info, "MediaName"), str(info, "IORegistryEntryName"))
+		if d.kind == KindUnknown {
+			d.kind = kindOf(names...)
+		}
 		if str(info, "BusProtocol") == "Secure Digital" {
 			d.kind = KindSD
 		}
@@ -353,6 +397,106 @@ func (s *darwin) list(ctx context.Context) ([]disk, error) {
 	return cards, nil
 }
 
+// nonEmpty keeps the names that say something, each once.
+func nonEmpty(names []string) []string {
+	var out []string
+	for _, n := range names {
+		if n = strings.TrimSpace(n); n != "" && !slices.Contains(out, n) {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// mounted lists where the file systems of a disk, as diskutil list tells
+// it, are mounted.
+func mounted(entry map[string]any) []string {
+	var roots []string
+	for _, p := range append([]map[string]any{entry}, dicts(entry["Partitions"])...) {
+		if mp := str(p, "MountPoint"); mp != "" {
+			roots = append(roots, mp)
+		}
+	}
+	return roots
+}
+
+// macContent are the partitions of a Mac's own file systems, which no
+// camera makes or reads.
+var macContent = []string{"Apple_APFS", "Apple_HFS", "Apple_HFSX", "Apple_CoreStorage", "Apple_Boot", "Apple_APFS_Recovery", "Apple_APFS_ISC"}
+
+// mayBeCard says why a disk that notCard does not take for a memory card
+// cannot be one either, or "" for one that may: a whole, physical disk
+// outside this Mac, on USB or Thunderbolt, no larger than the largest
+// cards and without a Mac's file system. Some CFexpress readers show their
+// card so, as an external drive is shown: nothing diskutil says tells the
+// two apart.
+func mayBeCard(info, entry map[string]any) string {
+	protocol := str(info, "BusProtocol")
+	switch {
+	case !flag(info, "WholeDisk", false):
+		return "it is not a whole disk"
+	case str(info, "VirtualOrPhysical") == "Virtual" || protocol == "Disk Image":
+		return "it is not a physical disk"
+	case flag(info, "OSInternalMedia", false) || flag(info, "Internal", true):
+		return "it is inside this Mac"
+	case protocol != "USB" && protocol != "PCI-Express" && protocol != "Thunderbolt":
+		return "it is not on USB or Thunderbolt"
+	case num(info, "Size") == 0 || num(info, "Size") > maxCardSize:
+		return "it is larger than any memory card"
+	}
+	for _, p := range append([]map[string]any{entry}, dicts(entry["Partitions"])...) {
+		if slices.Contains(macContent, str(p, "Content")) {
+			return "it has a Mac's file system, which no camera writes"
+		}
+	}
+	return ""
+}
+
+// registryNames returns what the USB devices and the NVMe controllers of
+// this Mac call themselves, by the whole disks on them: a card reader's
+// own name, which diskutil does not tell, and the model of the card in a
+// reader on Thunderbolt. The device nearest a disk names it.
+func registryNames(ctx context.Context) map[string][]string {
+	names := map[string][]string{}
+	for _, class := range []string{"IOUSBHostDevice", "IONVMeController"} {
+		limited, cancel := context.WithTimeout(ctx, 10*time.Second)
+		out, err := exec.CommandContext(limited, ioreg, "-a", "-l", "-w0", "-r", "-c", class).Output()
+		cancel()
+		if err != nil {
+			continue
+		}
+		v, err := decodePlist(out)
+		if err != nil {
+			continue
+		}
+		for _, root := range dicts(v) {
+			registryWalk(root, nil, names)
+		}
+	}
+	return names
+}
+
+// registryKeys are what a device in the I/O registry calls itself.
+var registryKeys = []string{"USB Product Name", "kUSBProductString", "USB Vendor Name", "Model Number", "Vendor Name"}
+
+func registryWalk(node map[string]any, above []string, names map[string][]string) {
+	var own []string
+	for _, key := range registryKeys {
+		if v := str(node, key); v != "" {
+			own = append(own, v)
+		}
+	}
+	if len(own) > 0 {
+		above = own
+	}
+	if bsd := str(node, "BSD Name"); diskID.MatchString(bsd) && flag(node, "Whole", false) && len(above) > 0 {
+		names[bsd] = above
+	}
+	for _, child := range dicts(node["IORegistryEntryChildren"]) {
+		registryWalk(child, above, names)
+	}
+}
+
 func diskNumber(id string) int {
 	n, _ := strconv.Atoi(strings.TrimPrefix(id, "disk"))
 	return n
@@ -361,9 +505,10 @@ func diskNumber(id string) int {
 // notCard says why a disk is not taken for a memory card in a reader, or
 // "" for one that is: removable media in a USB reader or in an SD slot, on
 // a physical device that is not this Mac's own storage. A drive in an
-// enclosure is not removable media, and is never taken for a card. Some
-// CFexpress readers do not call their media removable either: those count
-// when they call themselves CFexpress or XQD readers. What diskutil does
+// enclosure is not removable media, and is not taken for a card by this.
+// Many CFexpress readers do not call their media removable either: those
+// count when diskutil's names for them say CFexpress or XQD; the others
+// are for mayBeCard. What diskutil does
 // not say counts against a disk. A card that is write-protected is a card.
 func notCard(info map[string]any) string {
 	protocol := str(info, "BusProtocol")
@@ -377,7 +522,8 @@ func notCard(info map[string]any) string {
 	}
 	internal := flag(info, "Internal", true)
 	if !flag(info, "RemovableMedia", flag(info, "Removable", false)) {
-		if namedCFexpress(str(info, "MediaName"), str(info, "IORegistryEntryName")) && protocol == "USB" && !internal {
+		external := (protocol == "USB" || protocol == "PCI-Express" || protocol == "Thunderbolt") && !internal
+		if external && num(info, "Size") <= maxCardSize && namedCFexpress(str(info, "MediaName"), str(info, "IORegistryEntryName")) {
 			return ""
 		}
 		return "its media is not removable, as a drive's is not"

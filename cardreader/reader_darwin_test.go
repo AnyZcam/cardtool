@@ -74,6 +74,14 @@ func TestIsCard(t *testing.T) {
 		"a CFexpress reader on Thunderbolt": {map[string]any{
 			"WholeDisk": true, "VirtualOrPhysical": "Physical", "BusProtocol": "PCI-Express", "Internal": false,
 			"RemovableMedia": false, "WritableMedia": true, "MediaName": "CFexpress Card",
+		}, true},
+		"a Sony card in a reader on Thunderbolt": {map[string]any{
+			"WholeDisk": true, "VirtualOrPhysical": "Physical", "BusProtocol": "PCI-Express", "Internal": false,
+			"RemovableMedia": false, "WritableMedia": true, "MediaName": "CEB-G128", "Size": int64(128_035_676_160),
+		}, true},
+		"a drive larger than any card that calls itself a card reader": {map[string]any{
+			"WholeDisk": true, "VirtualOrPhysical": "Physical", "BusProtocol": "USB", "Internal": false,
+			"RemovableMedia": false, "WritableMedia": true, "MediaName": "Card Reader", "Size": int64(8_000_000_000_000),
 		}, false},
 		"something internal that is removable": {map[string]any{
 			"WholeDisk": true, "VirtualOrPhysical": "Physical", "BusProtocol": "SATA", "Internal": true,
@@ -84,6 +92,92 @@ func TestIsCard(t *testing.T) {
 		if got := isCard(c.info); got != c.want {
 			t.Errorf("%s: isCard = %v, want %v (%s)", name, got, c.want, notCard(c.info))
 		}
+	}
+}
+
+// What diskutil said of real drives and of disks a CFexpress reader made of
+// its card, and whether the user may be asked if it is the card.
+func TestMayBeCard(t *testing.T) {
+	external := func(protocol string, size int64, media string) map[string]any {
+		return map[string]any{
+			"WholeDisk": true, "VirtualOrPhysical": "Physical", "BusProtocol": protocol, "Internal": false,
+			"RemovableMedia": false, "Ejectable": true, "WritableMedia": true, "MediaName": media, "Size": size,
+		}
+	}
+	exfat := map[string]any{"Content": "GUID_partition_scheme", "Partitions": []any{
+		map[string]any{"Content": "EFI"}, map[string]any{"Content": "Microsoft Basic Data", "MountPoint": "/Volumes/NIKON Z 8"},
+	}}
+	apfs := map[string]any{"Content": "GUID_partition_scheme", "Partitions": []any{
+		map[string]any{"Content": "EFI"}, map[string]any{"Content": "Apple_APFS"},
+	}}
+	for name, c := range map[string]struct {
+		info, entry map[string]any
+		want        bool
+	}{
+		"a 24 TB USB hard drive":          {external("USB", 24_000_277_249_536, "Expansion HDD"), exfat, false},
+		"a 7.7 TB SSD on Thunderbolt":     {external("PCI-Express", 7_681_501_126_656, "VO007680KWUED"), exfat, false},
+		"a card in a USB reader":          {external("USB", 256_060_514_304, "ASM236x series"), exfat, true},
+		"a card in a Thunderbolt reader":  {external("PCI-Express", 512_110_190_592, "Generic"), exfat, true},
+		"a 4 TB card":                     {external("USB", 4_000_787_030_016, "USB3.2 NVMe"), exfat, true},
+		"an SSD with a Mac's file system": {external("USB", 1_000_204_886_016, "Samsung PSSD T7"), apfs, false},
+		"an empty card":                   {external("USB", 160_041_885_696, "USB3.2 NVMe"), map[string]any{"Content": ""}, true},
+		"the Mac's own SSD": {map[string]any{
+			"WholeDisk": true, "VirtualOrPhysical": "Physical", "BusProtocol": "Apple Fabric", "Internal": true,
+			"RemovableMedia": false, "WritableMedia": true, "Size": int64(500_000_000_000),
+		}, exfat, false},
+		"a SATA drive in a dock": {external("SATA", 1_000_000_000_000, "WDC WD10"), exfat, false},
+		"a disk image": {map[string]any{
+			"WholeDisk": true, "VirtualOrPhysical": "Virtual", "BusProtocol": "Disk Image", "Internal": false,
+			"RemovableMedia": false, "Size": int64(1_000_000_000),
+		}, exfat, false},
+		"a partition": {map[string]any{
+			"WholeDisk": false, "VirtualOrPhysical": "Physical", "BusProtocol": "USB", "Internal": false, "Size": int64(1_000_000_000),
+		}, exfat, false},
+		"nothing known": {map[string]any{}, map[string]any{}, false},
+	} {
+		if got := mayBeCard(c.info, c.entry) == ""; got != c.want {
+			t.Errorf("%s: mayBeCard = %v, want %v (%s)", name, got, c.want, mayBeCard(c.info, c.entry))
+		}
+	}
+	if got := mounted(exfat); len(got) != 1 || got[0] != "/Volumes/NIKON Z 8" {
+		t.Errorf("mounted: %q", got)
+	}
+}
+
+// What the I/O registry tells of the devices the disks are on: the nearest
+// names each disk.
+func TestRegistryWalk(t *testing.T) {
+	tree := map[string]any{
+		"USB Product Name": "USB3.0 Hub", "USB Vendor Name": "Hub Maker",
+		"IORegistryEntryChildren": []any{
+			map[string]any{
+				"USB Product Name": "CFexpress Card Reader", "kUSBProductString": "CFexpress Card Reader",
+				"IORegistryEntryChildren": []any{
+					map[string]any{"IORegistryEntryChildren": []any{
+						map[string]any{"BSD Name": "disk7", "Whole": true, "IORegistryEntryChildren": []any{
+							map[string]any{"BSD Name": "disk7s1", "Whole": false},
+						}},
+					}},
+				},
+			},
+			map[string]any{"BSD Name": "disk8", "Whole": true},
+		},
+	}
+	names := map[string][]string{}
+	registryWalk(tree, nil, names)
+	if got := names["disk7"]; len(got) != 2 || got[0] != "CFexpress Card Reader" {
+		t.Errorf("disk7: %q", got)
+	}
+	if got := names["disk8"]; len(got) != 2 || got[0] != "USB3.0 Hub" {
+		t.Errorf("disk8: %q", got)
+	}
+	if _, ok := names["disk7s1"]; ok {
+		t.Error("a partition is named")
+	}
+	// What ioreg prints is read, with numbers too large for an int64.
+	v, err := decodePlist([]byte(`<?xml version="1.0"?><plist version="1.0"><array><dict><key>Model Number</key><string>CEB-G128</string><key>Big</key><integer>18446744073709551615</integer></dict></array></plist>`))
+	if err != nil || len(dicts(v)) != 1 || str(dicts(v)[0], "Model Number") != "CEB-G128" {
+		t.Errorf("%v, %v", v, err)
 	}
 }
 

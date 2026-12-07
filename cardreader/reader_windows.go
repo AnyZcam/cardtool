@@ -51,6 +51,7 @@ const (
 	busUSB         = 7
 	busSD          = 12
 	busMMC         = 13
+	busNVMe        = 17
 	removableMedia = 11
 )
 
@@ -90,12 +91,29 @@ type win struct {
 	// the card is taken out or read again, or the reader is no longer
 	// watched.
 	locked map[int][]windows.Handle
+	// looked is what was found of the fixed drives that may be cards,
+	// by drive and size, so that their volumes are not read at every
+	// look; said is what was said of them, so that it is said once.
+	looked map[string]fixedLook
+	said   map[string]bool
 }
+
+// fixedLook is what was found of a fixed drive that may be a card.
+type fixedLook struct {
+	// card is a drive taken for the card, and unsure one the user is
+	// asked of; a drive that is neither is not a card.
+	card, unsure bool
+	at           time.Time
+}
+
+// lookAgain is how long what was found of a fixed drive is kept: a card's
+// volume is mounted a moment after it comes.
+const lookAgain = 6 * time.Second
 
 // The Go runtime has Windows show no "there is no disk in the drive" boxes
 // for the empty slots of a reader already.
 func newSystem(log func(message string)) system {
-	return &win{log: log, locked: map[int][]windows.Handle{}}
+	return &win{log: log, locked: map[int][]windows.Handle{}, looked: map[string]fixedLook{}, said: map[string]bool{}}
 }
 
 func drivePath(n int) string { return `\\.\PhysicalDrive` + strconv.Itoa(n) }
@@ -198,6 +216,20 @@ func (d drive) isCard() bool {
 	return d.removable && d.media == removableMedia && (d.bus == busUSB || d.bus == busSD || d.bus == busMMC)
 }
 
+// namedCard reports whether a fixed drive is a CFexpress card all the same:
+// one on USB, or on NVMe as a reader on Thunderbolt shows it, no larger
+// than a card, whose reader or card says it is a CFexpress one.
+func (d drive) namedCard() bool {
+	return !d.isCard() && (d.bus == busUSB || d.bus == busNVMe) && d.size > 0 && d.size <= maxCardSize && namedCFexpress(d.vendor, d.product)
+}
+
+// mayBeCard reports whether a fixed drive may be a card or a drive: one
+// on USB no larger than a card, as some CFexpress readers show their card,
+// and as a USB drive is shown. The user is asked which it is.
+func (d drive) mayBeCard() bool {
+	return !d.isCard() && d.bus == busUSB && d.size > 0 && d.size <= maxCardSize
+}
+
 // deviceNumber tells which physical drive a volume is on.
 func deviceNumber(volume string) (driveNumber uint32, err error) {
 	h, err := open(volume, 0)
@@ -262,6 +294,7 @@ func (w *win) candidates(ctx context.Context) ([]disk, error) {
 	system := systemDrive()
 	var cards []disk
 	present := map[int]bool{}
+	listed := map[string]bool{}
 	for n := 0; n < maxDrives; n++ {
 		if override != "" && strconv.Itoa(n) != override {
 			continue
@@ -275,23 +308,44 @@ func (w *win) candidates(ctx context.Context) ([]disk, error) {
 		if err != nil {
 			continue // an empty slot of a reader
 		}
-		if override == "" && (!d.isCard() || n == system) {
+		if override == "" && n == system {
 			continue
 		}
 		if d.size == 0 || d.blockSize < partition.MBRSize || d.blockSize%partition.MBRSize != 0 {
 			continue
 		}
-		present[n] = true
-		kind := kindOf(d.vendor, d.product)
-		if d.bus == busSD || d.bus == busMMC {
-			kind = KindSD
-		}
 		name := strings.TrimSpace(d.vendor + " " + d.product)
 		if name == "" {
 			name = "drive " + strconv.Itoa(n)
 		}
-		cards = append(cards, disk{id: strconv.Itoa(n), name: name, size: d.size, blockSize: d.blockSize, kind: kind, readOnly: d.readOnly})
+		c := disk{id: strconv.Itoa(n), name: name, size: d.size, blockSize: d.blockSize, kind: kindOf(d.vendor, d.product), readOnly: d.readOnly}
+		if override == "" && !d.isCard() {
+			listed[c.key()] = true
+			look := w.lookFixed(n, d, c)
+			if !look.card && !look.unsure {
+				continue
+			}
+			c.unsure = look.unsure
+			if c.kind == KindUnknown {
+				c.kind = KindCFexpressB // the cards readers show as fixed drives
+			}
+		}
+		present[n] = true
+		if d.bus == busSD || d.bus == busMMC {
+			c.kind = KindSD
+		}
+		cards = append(cards, c)
 	}
+	// What was found of the fixed drives that left is forgotten: it is
+	// found, and said, again when they come back.
+	w.mu.Lock()
+	for key := range w.looked {
+		if !listed[key] {
+			delete(w.looked, key)
+			delete(w.said, key)
+		}
+	}
+	w.mu.Unlock()
 	// The cards that were taken out no longer need their volumes locked.
 	w.mu.Lock()
 	for n := range w.locked {
@@ -301,6 +355,56 @@ func (w *win) candidates(ctx context.Context) ([]disk, error) {
 	}
 	w.mu.Unlock()
 	return cards, nil
+}
+
+// lookFixed tells whether a fixed drive is a CFexpress card in a reader
+// that shows it so, or may be one: the card when its reader or the card
+// says so, or when it holds a Nikon camera's folders; one the user is
+// asked of when it is on USB and has no NTFS volume, which no camera
+// makes.
+func (w *win) lookFixed(n int, d drive, c disk) fixedLook {
+	key := c.key()
+	w.mu.Lock()
+	look, ok := w.looked[key]
+	w.mu.Unlock()
+	if ok && time.Since(look.at) < lookAgain {
+		return look
+	}
+	look = fixedLook{at: time.Now()}
+	var message string
+	switch {
+	case d.namedCard():
+		look.card = true
+		message = c.String() + " is taken for a memory card: its reader shows it as a fixed drive, and says it is a CFexpress reader or card"
+	case d.mayBeCard():
+		var roots []string
+		ntfs := false
+		for _, v := range volumes(n) {
+			roots = append(roots, v.name)
+			if fs, _, err := fileSystem(v); err == nil && (fs == partition.FSNTFS || fs == "ReFS") {
+				ntfs = true
+			}
+		}
+		switch {
+		case ntfs:
+			message = c.String() + " is not taken for a memory card: it is a fixed drive with an NTFS volume"
+		case cameraFolders(roots...):
+			look.card = true
+			message = c.String() + " is taken for a memory card: its reader shows it as a fixed drive, and it holds a Nikon camera's folders"
+		default:
+			look.unsure = true
+			message = c.String() + " may be a memory card or a drive: its reader shows it as a fixed drive; it is used only if the user chooses it"
+		}
+	}
+	w.mu.Lock()
+	w.looked[key] = look
+	said := w.said[key]
+	w.said[key] = true
+	w.mu.Unlock()
+	if message != "" && !said {
+		w.log("card reader: " + message)
+	}
+	return look
 }
 
 // releaseLocked lets Windows mount a card's volumes again, with the lock
@@ -770,7 +874,9 @@ func addMBRDirect(ctx context.Context, n int, size uint64, partitionID string, o
 	}
 	// Asked again here, of the drive that is open to be written: only a
 	// card, and never the drive Windows runs from.
-	if n == systemDrive() || (!override && !d.isCard()) {
+	// A fixed drive is written only as one the user may have chosen as
+	// the card: the app asks them before it does.
+	if n == systemDrive() || (!override && !d.isCard() && !d.namedCard() && !d.mayBeCard()) {
 		return errNotACard
 	}
 	if d.size != size {

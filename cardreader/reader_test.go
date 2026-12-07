@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -46,6 +47,128 @@ func TestKindOf(t *testing.T) {
 	}
 	if !namedCFexpress("PG05.5", "CFexpress B Reader") || !namedCFexpress("Sony XQD") || namedCFexpress("Extreme SSD") {
 		t.Error("which readers call themselves CFexpress readers")
+	}
+	for _, names := range [][]string{
+		{"USB3.1 Card Reader"}, {"Generic", "CEB-G128"}, {"SanDisk", "SDCFE-256G"}, {"MC-CF660G"}, {"LCXEXPR128G"},
+	} {
+		if !namedCFexpress(names...) {
+			t.Errorf("%q is not taken for a CFexpress reader or card", names)
+		}
+	}
+	for _, names := range [][]string{
+		{"Expansion HDD"}, {"Generic", "VO007680KWUED"}, {"Samsung PSSD T7"}, {"ASM236x series", "ASMedia"}, {""},
+	} {
+		if namedCFexpress(names...) {
+			t.Errorf("%q is taken for a CFexpress reader or card", names)
+		}
+	}
+}
+
+// A card that was in a Nikon camera has its folders under DCIM.
+func TestCameraFolders(t *testing.T) {
+	dir := t.TempDir()
+	card, drive, other := filepath.Join(dir, "card"), filepath.Join(dir, "drive"), filepath.Join(dir, "other")
+	os.MkdirAll(filepath.Join(card, "DCIM", "100NCZ_8"), 0o755)
+	os.MkdirAll(filepath.Join(drive, "Photos", "100NCZ_8"), 0o755)
+	os.MkdirAll(filepath.Join(other, "DCIM", "100CANON"), 0o755)
+	os.WriteFile(filepath.Join(other, "DCIM", "101NIKON"), nil, 0o644) // a file, not a folder
+	if !cameraFolders("", other, card) {
+		t.Error("a Nikon camera's card is not told")
+	}
+	if cameraFolders(drive, other, filepath.Join(dir, "missing"), "") {
+		t.Error("a drive is taken for a Nikon camera's card")
+	}
+	for _, name := range []string{"100NCZ_9", "101NIKON", "102NCD50"} {
+		if !cameraFolder.MatchString(name) {
+			t.Errorf("%s is not a camera's folder", name)
+		}
+	}
+}
+
+// A disk that may be the card or a drive is not taken for the card until
+// the user chooses it, and only while it stays in the reader.
+func TestChoose(t *testing.T) {
+	fixed := disk{id: "disk6", name: "USB3.1 NVMe", size: 512_000_000_000, blockSize: 512, kind: KindCFexpressB, unsure: true}
+	sys := &fakeSystem{cards: []disk{fixed}, info: gptCard}
+	r := New("", nil)
+	r.sys = sys
+	type event struct {
+		present bool
+		kind    Kind
+	}
+	events := make(chan event, 10)
+	told := make(chan []Card, 10)
+	r.OnUnsure(func(c []Card) { told <- c })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r.Watch(ctx, func(present bool, kind Kind) { events <- event{present, kind} })
+
+	wait := func() any {
+		t.Helper()
+		select {
+		case e := <-events:
+			return e
+		case c := <-told:
+			return c
+		case <-time.After(5 * time.Second):
+			t.Fatal("nothing was told")
+		}
+		return nil
+	}
+	if e := wait(); e != (event{false, KindUnknown}) {
+		t.Fatalf("first %v", e)
+	}
+	if c, ok := wait().([]Card); !ok || len(c) != 1 || c[0].ID != "disk6" || !c[0].Unsure {
+		t.Fatalf("the disk that may be the card: %v", c)
+	}
+	if r.Describe() != "" {
+		t.Fatal("a disk that may be a drive is taken for the card unasked")
+	}
+	if err := r.Choose("disk9"); !errors.Is(err, ErrNoCard) {
+		t.Errorf("a disk that is not listed was chosen: %v", err)
+	}
+	if err := r.Choose("disk6"); err != nil {
+		t.Fatal(err)
+	}
+	// The disk is the card, and no longer one that may be.
+	gotCard, gotList := false, false
+	for i := 0; i < 2; i++ {
+		switch got := wait().(type) {
+		case event:
+			gotCard = got == event{true, KindCFexpressB}
+		case []Card:
+			gotList = len(got) == 0
+		}
+	}
+	if !gotCard || !gotList {
+		t.Fatalf("after the choice: card %v, list emptied %v", gotCard, gotList)
+	}
+	if !strings.HasPrefix(r.Describe(), "USB3.1 NVMe") {
+		t.Errorf("Describe: %q", r.Describe())
+	}
+	// It is taken out, and put back: it is asked of again.
+	sys.mu.Lock()
+	sys.cards = nil
+	sys.mu.Unlock()
+	if e := wait(); e != (event{false, KindCFexpressB}) {
+		t.Fatalf("gone: %v", e)
+	}
+	sys.mu.Lock()
+	sys.cards = []disk{fixed}
+	sys.mu.Unlock()
+	if c, ok := wait().([]Card); !ok || len(c) != 1 {
+		t.Fatalf("back: %v", c)
+	}
+	if r.Describe() != "" {
+		t.Error("a disk chosen before it left is taken for the card again unasked")
+	}
+
+	// Select takes it only by its name.
+	if _, err := r.Select(context.Background(), ""); !errors.Is(err, ErrNoCard) {
+		t.Errorf("Select of no name: %v", err)
+	}
+	if c, err := r.Select(context.Background(), "/dev/disk6"); err != nil || !c.Unsure {
+		t.Errorf("Select by name: %v, %v", c, err)
 	}
 }
 
