@@ -26,6 +26,7 @@ const usage = `cardtool: memory cards for a Nikon Z camera to start from
   cardtool add-mbr [card|image]      turn a GPT card into an MBR card, keeping its files
   cardtool mount [card]              mount the card's file system and print where
   cardtool copy <file> [card]        copy a file to the root of the card's file system
+  cardtool boot <file> [card]        copy ZFlashCore to the card as the file a camera starts from
   cardtool unmount [card]            make the card safe to remove
   cardtool watch                     tell when a card is put in or taken out, until interrupted
 
@@ -146,6 +147,7 @@ func run(argv []string) int {
 		"add-mbr": {do: t.addMBR, max: 1},
 		"mount":   {do: t.mount, max: 1},
 		"copy":    {do: t.copy, max: 2, needOne: true},
+		"boot":    {do: t.boot, max: 2, needOne: true},
 		"unmount": {do: t.unmount, max: 1},
 		"watch":   {do: t.watch},
 	}
@@ -579,4 +581,37 @@ func (t *tool) watch(ctx context.Context) (any, error) {
 	})
 	<-ctx.Done()
 	return nil, nil
+}
+
+// boot copies ZFlashCore to the card as the one file a camera starts from.
+func (t *tool) boot(ctx context.Context) (any, error) {
+	file := t.arg(0)
+	in, err := t.card(ctx, t.arg(1))
+	if err != nil {
+		return nil, err
+	}
+	if !in.Ready {
+		return nil, errors.New("the card has no MBR: add-mbr first")
+	}
+	name, parked, err := t.reader.CopyBoot(ctx, file, func(percent int) {
+		if !t.json {
+			fmt.Fprintf(os.Stderr, "\r%3d%%", percent)
+		}
+	})
+	if !t.json {
+		fmt.Fprintln(os.Stderr)
+	}
+	if err != nil {
+		return nil, err
+	}
+	t.say("copied %s to the card as %s", filepath.Base(file), name)
+	for _, p := range parked {
+		t.say("moved aside %s", p)
+	}
+	return struct {
+		Card   *cardreader.Card `json:"card"`
+		File   string           `json:"file"`
+		Parked []string         `json:"parked,omitempty"`
+		Log    []string         `json:"log,omitempty"`
+	}{in.Card, name, parked, t.log}, nil
 }
