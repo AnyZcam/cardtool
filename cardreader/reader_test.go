@@ -604,3 +604,73 @@ func TestWatchEnds(t *testing.T) {
 		t.Error("a card on a system without card readers")
 	}
 }
+
+// What the camera's boot loader does not read: cards of more than 2^32
+// sectors, sectors of more than 2048 bytes, and FAT32 laid out with
+// clusters of more than 1 MiB or fewer than 65,525 of them.
+func TestUnfit(t *testing.T) {
+	why := func(err error) Unfit {
+		var unfit *UnfitError
+		if errors.As(err, &unfit) {
+			return unfit.Why
+		}
+		return ""
+	}
+	for name, c := range map[string]struct {
+		d    disk
+		want Unfit
+	}{
+		"a 2 TB card":                        {disk{size: 2_000_398_934_016, blockSize: 512}, ""},
+		"2^32 sectors exactly":               {disk{size: 1 << 41, blockSize: 512}, ""},
+		"one sector more":                    {disk{size: 1<<41 + 512, blockSize: 512}, UnfitLarge},
+		"a 4 TB card":                        {disk{size: 4_096_805_658_624, blockSize: 512}, UnfitLarge},
+		"sectors of 2048 bytes":              {disk{size: 256_000_000_000, blockSize: 2048}, ""},
+		"sectors of 4096 bytes":              {disk{size: 256_000_000_000, blockSize: 4096}, UnfitSector},
+		"a 4 TB card with 4096-byte sectors": {disk{size: 4_096_805_658_624, blockSize: 4096}, UnfitSector},
+	} {
+		if got := why(unfitDisk(c.d)); got != c.want {
+			t.Errorf("%s: %q, want %q", name, got, c.want)
+		}
+	}
+	for name, c := range map[string]struct {
+		info cardInfo
+		want Unfit
+	}{
+		"FAT32 as cards come":            {cardInfo{fs: partition.FSFAT32, cluster: 32 << 10, clusters: 7_800_000}, ""},
+		"FAT32 with 1 MiB clusters":      {cardInfo{fs: partition.FSFAT32, cluster: 1 << 20, clusters: 70_000}, ""},
+		"FAT32 with 2 MiB clusters":      {cardInfo{fs: partition.FSFAT32, cluster: 2 << 20, clusters: 120_000}, UnfitFormat},
+		"FAT32 with too few":             {cardInfo{fs: partition.FSFAT32, cluster: 4096, clusters: 65_524}, UnfitFormat},
+		"FAT32 with just enough":         {cardInfo{fs: partition.FSFAT32, cluster: 4096, clusters: 65_525}, ""},
+		"FAT32 whose layout is not told": {cardInfo{fs: partition.FSFAT32}, ""},
+		"exFAT with large clusters":      {cardInfo{fs: partition.FSExFAT, cluster: 4 << 20, clusters: 1000}, ""},
+	} {
+		if got := why(unfitFS(c.info)); got != c.want {
+			t.Errorf("%s: %q, want %q", name, got, c.want)
+		}
+	}
+
+	// PartitionTable says so of the card in the reader, before and after
+	// reading its table.
+	large := disk{id: "disk8", name: "CFexpress Reader", size: 4_096_805_658_624, blockSize: 512, kind: KindCFexpressB}
+	sys := &fakeSystem{cards: []disk{large}, info: gptCard}
+	r := &Reader{sys: sys, log: func(string) {}}
+	if _, err := r.Select(context.Background(), ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.PartitionTable(context.Background()); why(err) != UnfitLarge {
+		t.Errorf("a 4 TB card: %v", err)
+	}
+	small := disk{id: "disk9", name: "SD Reader", size: 300 << 20, blockSize: 512, kind: KindSD}
+	sys.cards = []disk{small}
+	sys.set(cardInfo{table: TableMBR, volume: "v", volumeID: "fs", fs: partition.FSFAT32, cluster: 4096, clusters: 76_647}, nil)
+	if _, err := r.Select(context.Background(), ""); err != nil {
+		t.Fatal(err)
+	}
+	if table, err := r.PartitionTable(context.Background()); err != nil || table != TableMBR {
+		t.Errorf("a FAT32 card as cards come: %q, %v", table, err)
+	}
+	sys.set(cardInfo{table: TableMBR, volume: "v", volumeID: "fs", fs: partition.FSFAT32, cluster: 4096, clusters: 1000}, nil)
+	if _, err := r.PartitionTable(context.Background()); why(err) != UnfitFormat {
+		t.Errorf("a FAT32 card with too few clusters: %v", err)
+	}
+}

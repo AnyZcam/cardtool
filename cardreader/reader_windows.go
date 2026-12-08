@@ -103,7 +103,10 @@ type fixedLook struct {
 	// card is a drive taken for the card, and unsure one the user is
 	// asked of; a drive that is neither is not a card.
 	card, unsure bool
-	at           time.Time
+	// pcie is the PCI Express generation of a card on NVMe (see
+	// Card.PCIe).
+	pcie int
+	at   time.Time
 }
 
 // lookAgain is how long what was found of a fixed drive is kept: a card's
@@ -326,6 +329,7 @@ func (w *win) candidates(ctx context.Context) ([]disk, error) {
 				continue
 			}
 			c.unsure = look.unsure
+			c.pcie = look.pcie
 			if c.kind == KindUnknown {
 				c.kind = KindCFexpressB // the cards readers show as fixed drives
 			}
@@ -396,6 +400,11 @@ func (w *win) lookFixed(n int, d drive, c disk) fixedLook {
 			message = c.String() + " may be a memory card or a drive: its reader shows it as a fixed drive; it is used only if the user chooses it"
 		}
 	}
+	if (look.card || look.unsure) && d.bus == busNVMe {
+		if look.pcie = pcieGen(n); look.pcie >= cfexpress4Gen && message != "" {
+			message += fmt.Sprintf("; it says it runs at PCI Express %d.0: it is a CFexpress 4.0 card, which the camera may not start from", look.pcie)
+		}
+	}
 	w.mu.Lock()
 	w.looked[key] = look
 	said := w.said[key]
@@ -405,6 +414,117 @@ func (w *win) lookFixed(n int, d drive, c disk) fixedLook {
 		w.log("card reader: " + message)
 	}
 	return look
+}
+
+// What the device tree is asked with: which device a drive is, the devices
+// above it, and what Windows read of a PCI device's registers.
+var (
+	cfgmgr32                     = windows.NewLazySystemDLL("cfgmgr32.dll")
+	cmGetDeviceInterfaceProperty = cfgmgr32.NewProc("CM_Get_Device_Interface_PropertyW")
+	cmLocateDevNode              = cfgmgr32.NewProc("CM_Locate_DevNodeW")
+	cmGetParent                  = cfgmgr32.NewProc("CM_Get_Parent")
+	cmGetDevNodeProperty         = cfgmgr32.NewProc("CM_Get_DevNode_PropertyW")
+	guidDiskInterface            = windows.GUID{Data1: 0x53f56307, Data2: 0xb6bf, Data3: 0x11d0, Data4: [8]byte{0x94, 0xf2, 0x00, 0xa0, 0xc9, 0x1e, 0xfb, 0x8b}}
+	devpkeyInstanceID            = windows.DEVPROPKEY{FmtID: windows.DEVPROPGUID{Data1: 0x78c34fc8, Data2: 0x104a, Data3: 0x4aca, Data4: [8]byte{0x9e, 0xa4, 0x52, 0x4d, 0x52, 0x99, 0x6e, 0x57}}, PID: 256}
+	devpkeyPCIBaseClass          = pciKey(3)
+	devpkeyPCISubClass           = pciKey(4)
+	devpkeyPCIMaxLinkSpeed       = pciKey(11)
+)
+
+// pciKey is one of the properties of PCI devices (pciprop.h).
+func pciKey(pid windows.DEVPROPID) windows.DEVPROPKEY {
+	return windows.DEVPROPKEY{FmtID: windows.DEVPROPGUID{Data1: 0x3ab22e31, Data2: 0x8264, Data3: 0x4b4e, Data4: [8]byte{0x9a, 0xf5, 0xa8, 0xd2, 0xd8, 0xe3, 0x3e, 0x62}}, PID: pid}
+}
+
+// The PCI class of NVMe controllers: mass storage, non-volatile memory.
+const (
+	pciMassStorage = 0x01
+	pciNVM         = 0x08
+)
+
+// pcieGen returns the fastest PCI Express generation a drive on NVMe can
+// run at, as its controller says, or 0 when that is not known: a card in a
+// reader on Thunderbolt or USB4 is on PCI Express itself. Any user may ask.
+func pcieGen(n int) int {
+	paths, err := windows.CM_Get_Device_Interface_List("", &guidDiskInterface, windows.CM_GET_DEVICE_INTERFACE_LIST_PRESENT)
+	if err != nil {
+		return 0
+	}
+	for _, path := range paths {
+		if number, err := deviceNumber(path); err != nil || int(number) != n {
+			continue
+		}
+		p, err := windows.UTF16PtrFromString(path)
+		if err != nil {
+			return 0
+		}
+		id, ok := property(func(typ *uint32, buf *byte, size *uint32) uintptr {
+			r, _, _ := cmGetDeviceInterfaceProperty.Call(uintptr(unsafe.Pointer(p)), uintptr(unsafe.Pointer(&devpkeyInstanceID)), uintptr(unsafe.Pointer(typ)), uintptr(unsafe.Pointer(buf)), uintptr(unsafe.Pointer(size)), 0)
+			return r
+		})
+		if !ok || len(id) < 2 {
+			return 0
+		}
+		var node windows.DEVINST
+		if r, _, _ := cmLocateDevNode.Call(uintptr(unsafe.Pointer(&node)), uintptr(unsafe.Pointer(&id[0])), 0); r != 0 {
+			return 0
+		}
+		// The nearest PCI device above the drive is its controller: the
+		// card itself when it is an NVMe one, and the USB controller of a
+		// USB reader, which tells nothing of the card, when it is not.
+		for range 16 {
+			var parent windows.DEVINST
+			if r, _, _ := cmGetParent.Call(uintptr(unsafe.Pointer(&parent)), uintptr(node), 0); r != 0 {
+				return 0
+			}
+			node = parent
+			base, ok := nodeNumber(node, &devpkeyPCIBaseClass)
+			if !ok {
+				continue
+			}
+			if sub, _ := nodeNumber(node, &devpkeyPCISubClass); base != pciMassStorage || sub != pciNVM {
+				return 0
+			}
+			// The Max Link Speed of its link capabilities: 1 is 2.5
+			// GT/s, 4 is 16.
+			speed, _ := nodeNumber(node, &devpkeyPCIMaxLinkSpeed)
+			return int(speed & 0xF)
+		}
+		return 0
+	}
+	return 0
+}
+
+// property reads a device property with get, which a cfgmgr32 call does
+// into the buffer it is given.
+func property(get func(typ *uint32, buf *byte, size *uint32) uintptr) ([]uint16, bool) {
+	buf := make([]uint16, 256)
+	var typ uint32
+	size := uint32(len(buf) * 2)
+	if r := get(&typ, (*byte)(unsafe.Pointer(&buf[0])), &size); r != 0 {
+		return nil, false
+	}
+	return buf[:size/2], true
+}
+
+// nodeNumber reads a device's property that is a number, of one to four
+// bytes.
+func nodeNumber(node windows.DEVINST, key *windows.DEVPROPKEY) (uint32, bool) {
+	var b [8]byte
+	var typ uint32
+	size := uint32(len(b))
+	if r, _, _ := cmGetDevNodeProperty.Call(uintptr(node), uintptr(unsafe.Pointer(key)), uintptr(unsafe.Pointer(&typ)), uintptr(unsafe.Pointer(&b[0])), uintptr(unsafe.Pointer(&size)), 0); r != 0 {
+		return 0, false
+	}
+	switch size {
+	case 1:
+		return uint32(b[0]), true
+	case 2:
+		return uint32(binary.LittleEndian.Uint16(b[:2])), true
+	case 4:
+		return binary.LittleEndian.Uint32(b[:4]), true
+	}
+	return 0, false
 }
 
 // releaseLocked lets Windows mount a card's volumes again, with the lock
@@ -553,6 +673,25 @@ func fileSystem(v volume) (partition.FS, uint32, error) {
 	return partition.FS(windows.UTF16ToString(name[:])), serial, nil
 }
 
+// getDiskFreeSpace is GetDiskFreeSpaceW, which golang.org/x/sys does not
+// have: it tells a volume's cluster and how many clusters it has.
+var getDiskFreeSpace = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetDiskFreeSpaceW")
+
+// clusterLayout returns the size of a volume's cluster in bytes, and how
+// many clusters it has, or 0 where Windows does not tell.
+func clusterLayout(root string) (cluster, clusters uint64) {
+	p, err := windows.UTF16PtrFromString(root)
+	if err != nil {
+		return 0, 0
+	}
+	var perCluster, sector, free, total uint32
+	ok, _, _ := getDiskFreeSpace.Call(uintptr(unsafe.Pointer(p)), uintptr(unsafe.Pointer(&perCluster)), uintptr(unsafe.Pointer(&sector)), uintptr(unsafe.Pointer(&free)), uintptr(unsafe.Pointer(&total)))
+	if ok == 0 {
+		return 0, 0
+	}
+	return uint64(perCluster) * uint64(sector), uint64(total)
+}
+
 func driveNumber(d disk) (int, error) {
 	n, err := strconv.Atoi(d.id)
 	if err != nil || n < 0 || n >= maxDrives {
@@ -641,6 +780,7 @@ func (w *win) inspect(ctx context.Context, d disk) (cardInfo, error) {
 		slice
 		volume string
 		serial uint32
+		fs     partition.FS
 	}
 	var readable []part
 	var found []partition.FS
@@ -671,6 +811,7 @@ func (w *win) inspect(ctx context.Context, d disk) (cardInfo, error) {
 			if v.offset == s.offset {
 				p.volume = v.name
 				fs, p.serial, asked = fileSystem(v)
+				p.fs = fs
 			}
 		}
 		if asked != nil && mayHoldData(style, s) && untold < 0 {
@@ -723,6 +864,8 @@ func (w *win) inspect(ctx context.Context, d disk) (cardInfo, error) {
 	// table changes, as its size does; the volume's name may not.
 	info.volume = data.volume
 	info.volumeID = fmt.Sprintf("%08X/%d", data.serial, data.length)
+	info.fs = data.fs
+	info.cluster, info.clusters = clusterLayout(data.volume)
 
 	// What the card's own sectors say counts for more, where Windows lets
 	// the app read them without an administrator. What is left of a GPT

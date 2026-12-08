@@ -3,6 +3,7 @@ package cardreader
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -317,6 +318,9 @@ func (s *darwin) list(ctx context.Context) ([]disk, error) {
 	// What the devices the disks are on call themselves, asked of the
 	// I/O registry when a disk may be a card.
 	var registry map[string][]string
+	// The PCI Express generations of the cards on it, asked of the I/O
+	// registry when a card is on PCI Express.
+	var gens map[string]int
 	for _, entry := range dicts(list["AllDisksAndPartitions"]) {
 		id := str(entry, "DeviceIdentifier")
 		if !diskID.MatchString(id) || (override != "" && id != override) {
@@ -383,6 +387,16 @@ func (s *darwin) list(ctx context.Context) ([]disk, error) {
 		}
 		if str(info, "BusProtocol") == "Secure Digital" {
 			d.kind = KindSD
+		}
+		if protocol := str(info, "BusProtocol"); protocol == "PCI-Express" || protocol == "Thunderbolt" {
+			// A card in a reader on Thunderbolt or USB4 is on PCI
+			// Express itself, and says what it can run at.
+			if gens == nil {
+				gens = pcieGens(ctx)
+			}
+			if d.pcie = gens[id]; d.pcie >= cfexpress4Gen {
+				once(key+"/pcie", fmt.Sprintf("%s says it runs at PCI Express %d.0: it is a CFexpress 4.0 card, which the camera may not start from", d, d.pcie))
+			}
 		}
 		cards = append(cards, d)
 	}
@@ -496,6 +510,53 @@ func registryWalk(node map[string]any, above []string, names map[string][]string
 		registryWalk(child, above, names)
 	}
 }
+
+// pcieGens returns the fastest PCI Express generation of the NVMe devices of
+// this Mac, by the whole disks on them: what a card in a reader on
+// Thunderbolt or USB4 says it can run at, in its own link capabilities.
+func pcieGens(ctx context.Context) map[string]int {
+	gens := map[string]int{}
+	limited, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(limited, ioreg, "-a", "-l", "-w0", "-r", "-c", "IOPCIDevice").Output()
+	if err != nil {
+		return gens
+	}
+	v, err := decodePlist(out)
+	if err != nil {
+		return gens
+	}
+	for _, root := range dicts(v) {
+		pcieWalk(root, 0, gens)
+	}
+	return gens
+}
+
+// pcieWalk finds the disks under the PCI devices of the I/O registry. The
+// nearest PCI device above a disk is its NVMe controller, the card itself;
+// gen is that one's generation, or 0 when it is not an NVMe controller,
+// as the USB controller of a USB reader is not.
+func pcieWalk(node map[string]any, gen int, gens map[string]int) {
+	if caps, ok := node["IOPCIExpressLinkCapabilities"].(int64); ok {
+		gen = 0
+		if class, err := base64.StdEncoding.DecodeString(strings.Join(strings.Fields(str(node, "class-code")), "")); err == nil && len(class) >= 3 && class[2] == pciMassStorage && class[1] == pciNVM {
+			// Max Link Speed, the low 4 bits: 1 is 2.5 GT/s, 4 is 16.
+			gen = int(caps & 0xF)
+		}
+	}
+	if bsd := str(node, "BSD Name"); diskID.MatchString(bsd) && flag(node, "Whole", false) && gen > 0 {
+		gens[bsd] = gen
+	}
+	for _, child := range dicts(node["IORegistryEntryChildren"]) {
+		pcieWalk(child, gen, gens)
+	}
+}
+
+// The PCI class of NVMe controllers: mass storage, non-volatile memory.
+const (
+	pciMassStorage = 0x01
+	pciNVM         = 0x08
+)
 
 func diskNumber(id string) int {
 	n, _ := strconv.Atoi(strings.TrimPrefix(id, "disk"))
@@ -614,6 +675,8 @@ func (s *darwin) inspectOnce(ctx context.Context, d disk) (info cardInfo, untold
 	// add are not counted.
 	type slice struct {
 		id, partitionID, volumeID string
+		fs                        partition.FS
+		cluster, clusters         uint64
 	}
 	var readable []slice
 	var found []partition.FS
@@ -649,7 +712,13 @@ func (s *darwin) inspectOnce(ctx context.Context, d disk) (info cardInfo, untold
 			if volumeID == "" {
 				volumeID = str(pinfo, "VolumeName") + "/" + strconv.FormatUint(num(p, "Size"), 10)
 			}
-			readable = append(readable, slice{id: id, partitionID: str(p, "DiskUUID"), volumeID: volumeID})
+			// The layout of a mounted file system: its cluster and
+			// its size, whose quotient is how many clusters it has.
+			s := slice{id: id, partitionID: str(p, "DiskUUID"), volumeID: volumeID, fs: fs, cluster: num(pinfo, "VolumeAllocationBlockSize")}
+			if s.cluster > 0 {
+				s.clusters = num(pinfo, "VolumeSize") / s.cluster
+			}
+			readable = append(readable, s)
 		}
 	}
 
@@ -675,6 +744,7 @@ func (s *darwin) inspectOnce(ctx context.Context, d disk) (info cardInfo, untold
 		}
 	}
 	info.volume, info.volumeID = data.id, data.volumeID
+	info.fs, info.cluster, info.clusters = data.fs, data.cluster, data.clusters
 
 	// What the card's own sectors say counts for more, where the app may
 	// read them: that is root's to do, but for a disk image.

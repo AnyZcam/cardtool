@@ -33,8 +33,10 @@ const usage = `cardtool: memory cards for a Nikon Z camera to start from
 A card is named as list names it: disk4 on macOS, 2 on Windows, sdb on
 Linux. Without a name, the one card there is is meant. Some CFexpress
 readers show their card as a fixed disk, as a drive is shown: list marks
-such a disk, and it is used only when it is named. An image is a file
-that holds a card sector by sector.
+such a disk, and it is used only when it is named. A card in a reader on
+Thunderbolt or USB4 says which PCI Express generation it runs at: list
+marks a CFexpress 4.0 card, which the camera may not start from. An
+image is a file that holds a card sector by sector.
 
   --json         answer in JSON, on standard output
   --dry-run      add-mbr: say what would be done, and write nothing
@@ -43,7 +45,9 @@ that holds a card sector by sector.
   --no-backup    add-mbr: keep no copy of them
 
 Exit status: 0 done, 1 failed, 2 not understood, 3 the card has to be
-formatted first, 4 declined by the user, 5 no card or more than one.
+formatted first, 4 declined by the user, 5 no card or more than one, 6 a
+card the camera cannot start from (larger than 2 TiB, sectors larger than
+2048 bytes, or a FAT32 layout it does not read).
 `
 
 // The exit statuses.
@@ -54,6 +58,7 @@ const (
 	exitFormat
 	exitCanceled
 	exitNoCard
+	exitUnfit
 )
 
 // options are what the command line said.
@@ -196,8 +201,11 @@ type failure struct {
 func (t *tool) fail(err error) int {
 	f, status := failure{Error: err.Error(), Code: "failed", Log: t.log}, exitFailed
 	var format *cardreader.FormatError
+	var unfit *cardreader.UnfitError
 	var none *partition.NoDataPartitionError
 	switch {
+	case errors.As(err, &unfit):
+		f.Code, f.Found, status = "unfit", string(unfit.Why), exitUnfit
 	case errors.As(err, &format):
 		f.Code, f.Found, status = "format", format.Found, exitFormat
 	case formatting(err):
@@ -221,8 +229,13 @@ func (t *tool) fail(err error) int {
 		t.print(f)
 	} else {
 		fmt.Fprintln(os.Stderr, "cardtool:", err)
-		if status == exitFormat {
+		switch {
+		case status == exitFormat:
 			fmt.Fprintln(os.Stderr, "cardtool: the card has to be formatted, as FAT32 or exFAT, before a camera can start from it")
+		case status == exitUnfit && unfit.Why == cardreader.UnfitFormat:
+			fmt.Fprintln(os.Stderr, "cardtool: the camera cannot start from the card as it is formatted: format it in the camera")
+		case status == exitUnfit:
+			fmt.Fprintln(os.Stderr, "cardtool: the camera cannot start from this card: use another one")
 		}
 	}
 	return status
@@ -285,6 +298,9 @@ func describe(c cardreader.Card) string {
 	}
 	if c.Unsure {
 		s += "  (a card or a drive: name it if it is the card)"
+	}
+	if c.CFexpress4() {
+		s += fmt.Sprintf("  (CFexpress 4.0, PCI Express %d.0: the camera may not start from it; use a CFexpress 2.0 card)", c.PCIe)
 	}
 	return s
 }

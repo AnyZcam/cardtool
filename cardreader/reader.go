@@ -78,6 +78,70 @@ type FormatError struct {
 func (e *FormatError) Error() string { return e.Err.Error() }
 func (e *FormatError) Unwrap() error { return e.Err }
 
+// UnfitError is a card the camera cannot start ZFlashCore from, whatever
+// is done to its partition table: its boot loader does not read cards of
+// its size or of its sectors, or a FAT32 file system of that layout.
+type UnfitError struct {
+	Why Unfit
+	// Err says what the reader found.
+	Err error
+}
+
+func (e *UnfitError) Error() string { return e.Err.Error() }
+func (e *UnfitError) Unwrap() error { return e.Err }
+
+// Unfit is why the camera cannot start from a card.
+type Unfit string
+
+// Why the camera cannot start from a card.
+const (
+	// UnfitLarge is a card of more than 2^32 sectors, 2 TiB of sectors
+	// of 512 bytes: the boot loader numbers sectors with 32 bits.
+	UnfitLarge Unfit = "large"
+	// UnfitSector is a card with sectors of more than 2048 bytes, as
+	// cards of 4096-byte sectors ("4Kn") have.
+	UnfitSector Unfit = "sector"
+	// UnfitFormat is a FAT32 file system with clusters of more than
+	// 1 MiB, or with fewer than 65,525 clusters: formatted anew, in the
+	// camera, the card is one the boot loader reads.
+	UnfitFormat Unfit = "format"
+)
+
+// What the camera's boot loader reads.
+const (
+	loaderMaxSectors    = 1 << 32
+	loaderMaxSectorSize = 2048
+	loaderMaxCluster    = 1 << 20
+	fat32MinClusters    = 65525
+)
+
+// unfitDisk returns an *UnfitError for a card the camera's boot loader
+// does not read, by its size and its sectors.
+func unfitDisk(d disk) error {
+	switch {
+	case d.blockSize > loaderMaxSectorSize:
+		return &UnfitError{Why: UnfitSector, Err: fmt.Errorf("the card has sectors of %d bytes: the camera starts from cards with sectors of %d bytes at most", d.blockSize, loaderMaxSectorSize)}
+	case d.blockSize > 0 && d.size/uint64(d.blockSize) > loaderMaxSectors:
+		return &UnfitError{Why: UnfitLarge, Err: fmt.Errorf("the card holds %s: the camera starts from cards of 2 TiB (%s) at most", formatSize(d.size), formatSize(loaderMaxSectors*512))}
+	}
+	return nil
+}
+
+// unfitFS returns an *UnfitError for a file system the camera's boot
+// loader does not read, as far as the system told its layout.
+func unfitFS(info cardInfo) error {
+	if info.fs != partition.FSFAT32 || info.cluster == 0 {
+		return nil
+	}
+	switch {
+	case info.cluster > loaderMaxCluster:
+		return &UnfitError{Why: UnfitFormat, Err: fmt.Errorf("the card's FAT32 file system has clusters of %d bytes: the camera reads clusters of 1 MiB at most", info.cluster)}
+	case info.clusters > 0 && info.clusters < fat32MinClusters:
+		return &UnfitError{Why: UnfitFormat, Err: fmt.Errorf("the card's FAT32 file system has %d clusters: the camera reads FAT32 with %d clusters or more", info.clusters, fat32MinClusters)}
+	}
+	return nil
+}
+
 // ErrCanceled is what the reader's methods return when the user declined
 // what the system asked them: its password, or its consent.
 var ErrCanceled = errors.New("canceled by the user")
@@ -155,6 +219,9 @@ type disk struct {
 	// their card. The reader takes it for the card only once the user
 	// chose it (see Choose).
 	unsure bool
+	// pcie is the fastest PCI Express generation the card can run at,
+	// or 0 when its reader does not show it (see Card.PCIe).
+	pcie int
 }
 
 func (d disk) String() string {
@@ -181,6 +248,11 @@ type cardInfo struct {
 	// volumeID tells that file system from any other: it stays the same
 	// whatever the app does to the card's partition table.
 	volumeID string
+	// fs is that file system, and cluster and clusters its layout as
+	// the system tells it: the size of a cluster in bytes, and how many
+	// there are; 0 where the system does not tell.
+	fs                partition.FS
+	cluster, clusters uint64
 }
 
 // system is a system's part of the reader.
@@ -261,10 +333,23 @@ type Card struct {
 	// Unsure is a disk that may be a card or a drive: the reader takes
 	// it for the card only when it is chosen, with Choose or Select.
 	Unsure bool `json:"unsure,omitempty"`
+	// PCIe is the fastest PCI Express generation the card can run at, as
+	// the card itself says: 3 for a CFexpress 2.0 card, 4 for a CFexpress
+	// 4.0 one. It is 0 when the reader does not show it: only a reader on
+	// Thunderbolt or USB4, in a port of that kind, does.
+	PCIe int `json:"pcie,omitempty"`
 }
 
+// cfexpress4Gen is the PCI Express generation of CFexpress 4.0 cards; those
+// of CFexpress 2.0 run at generation 3 at most.
+const cfexpress4Gen = 4
+
+// CFexpress4 reports whether the card says it is a CFexpress 4.0 card, which
+// the camera may not start from.
+func (c Card) CFexpress4() bool { return c.PCIe >= cfexpress4Gen }
+
 func (d disk) card() Card {
-	return Card{ID: d.id, Name: d.name, Size: d.size, BlockSize: d.blockSize, Kind: d.kind, ReadOnly: d.readOnly, Unsure: d.unsure}
+	return Card{ID: d.id, Name: d.name, Size: d.size, BlockSize: d.blockSize, Kind: d.kind, ReadOnly: d.readOnly, Unsure: d.unsure, PCIe: d.pcie}
 }
 
 // Info is what the reader found on a card.
@@ -448,6 +533,16 @@ func (r *Reader) Describe() string {
 	return r.card.name + " · " + formatSize(r.card.size)
 }
 
+// Card returns the card in the reader, and false when there is none.
+func (r *Reader) Card() (Card, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.card == nil {
+		return Card{}, false
+	}
+	return r.card.card(), true
+}
+
 // Watch follows the card reader until ctx is done. A disk that may be the
 // card or a drive is not taken for the card until it is chosen: it is told
 // to the function given to OnUnsure.
@@ -601,9 +696,17 @@ func (r *Reader) PartitionTable(ctx context.Context) (Table, error) {
 	if d.readOnly {
 		return "", errWriteProtected
 	}
+	// What makes a card one the camera cannot start from at all is said
+	// first: no partition table makes it one it can.
+	if err := unfitDisk(d); err != nil {
+		return "", err
+	}
 	info, err := r.sys.inspect(ctx, d)
 	if err != nil {
 		return "", unusable(err)
+	}
+	if err := unfitFS(info); err != nil {
+		return "", err
 	}
 	r.remember(d, info)
 	return info.table, nil

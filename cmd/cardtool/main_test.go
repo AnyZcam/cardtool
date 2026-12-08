@@ -6,8 +6,10 @@ import (
 	"hash/crc32"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"cardtool/cardreader"
 	"cardtool/partition"
 )
 
@@ -186,6 +188,17 @@ func TestUsage(t *testing.T) {
 	for _, args := range [][]string{{}, {"format"}, {"inspect", "a", "b"}, {"copy"}, {"list", "--nonsense"}} {
 		if status := cardtool(t, nil, args...); status != exitUsage {
 			t.Errorf("cardtool %v: status %d, want %d", args, status, exitUsage)
+		}
+	}
+}
+
+// A card that says it is a CFexpress 4.0 one is marked; one that says it is
+// a 2.0 one, or says nothing, is not.
+func TestDescribeCFexpress4(t *testing.T) {
+	for pcie, want := range map[int]bool{0: false, 3: false, 4: true, 5: true} {
+		c := cardreader.Card{ID: "disk4", Name: "Card", Size: 512e9, Kind: cardreader.KindCFexpressB, PCIe: pcie}
+		if got := strings.Contains(describe(c), "CFexpress 4.0"); got != want {
+			t.Errorf("PCIe %d: %q", pcie, describe(c))
 		}
 	}
 }

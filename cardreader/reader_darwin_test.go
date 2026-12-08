@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -178,6 +180,42 @@ func TestRegistryWalk(t *testing.T) {
 	v, err := decodePlist([]byte(`<?xml version="1.0"?><plist version="1.0"><array><dict><key>Model Number</key><string>CEB-G128</string><key>Big</key><integer>18446744073709551615</integer></dict></array></plist>`))
 	if err != nil || len(dicts(v)) != 1 || str(dicts(v)[0], "Model Number") != "CEB-G128" {
 		t.Errorf("%v, %v", v, err)
+	}
+}
+
+// A card in a reader on Thunderbolt or USB4 says the PCI Express generation
+// it can run at; a disk under a USB controller says none.
+func TestPCIeWalk(t *testing.T) {
+	// As ioreg -a prints the PCI devices: a bridge (class 06 04), the
+	// NUMINUO CFexpress 4.0 card behind it (01 08 02, Gen4 x2, running at
+	// Gen4), a CFexpress 2.0 card (Gen3), and a USB controller (0C 03 30)
+	// with a reader on it.
+	pci := func(class string, caps int, children string) string {
+		return fmt.Sprintf(`<dict><key>class-code</key><data>
+	%s
+	</data><key>IOPCIExpressLinkCapabilities</key><integer>%d</integer><key>IORegistryEntryChildren</key><array>%s</array></dict>`, class, caps, children)
+	}
+	disk := func(bsd string, partitions string) string {
+		return `<dict><key>IORegistryEntryChildren</key><array><dict><key>BSD Name</key><string>` + bsd + `</string><key>Whole</key><true/><key>IORegistryEntryChildren</key><array>` + partitions + `</array></dict></array></dict>`
+	}
+	partition := `<dict><key>BSD Name</key><string>disk4s1</string><key>Whole</key><false/></dict>`
+	tree := `<?xml version="1.0"?><plist version="1.0"><array>` +
+		pci("AAQGAA==", 21194769,
+			pci("AAQGAA==", 8087620, pci("AggBAA==", 4417572, disk("disk4", partition)))+
+				pci("AAQGAA==", 8087620, pci("AggBAA==", 0x436823, disk("disk6", ""))),
+		) +
+		pci("MAMMAA==", 0x436824, disk("disk5", "")) +
+		`</array></plist>`
+	v, err := decodePlist([]byte(tree))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gens := map[string]int{}
+	for _, root := range dicts(v) {
+		pcieWalk(root, 0, gens)
+	}
+	if want := map[string]int{"disk4": 4, "disk6": 3}; !maps.Equal(gens, want) {
+		t.Errorf("got %v, want %v", gens, want)
 	}
 }
 
